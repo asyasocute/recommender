@@ -1,9 +1,10 @@
 """every page renders and every button round-trips (hide → shows up in its tab → undo)"""
 import re
+from urllib.parse import unquote_plus
 import pytest
 from fastapi.testclient import TestClient
 
-from recommender import store
+from recommender import store, viz
 from recommender.web.app import app
 
 @pytest.fixture()
@@ -21,7 +22,7 @@ def first_action(html, path):
 
 def test_pages_render(client):
     for url in ("/?seed=1", "/?seed=1&group=1", "/?seed=1&heard=1&nowant=1", "/wishlist", "/rate", "/hidden",
-                "/static/style.css", "/static/app.js"):
+                "/static/style.css", "/static/app.js", "/static/viz.js"):
         assert client.get(url).status_code == 200, url
     assert client.get("/", follow_redirects=False).status_code == 303  # pins a seed in the url
 
@@ -44,7 +45,7 @@ def test_heard_then_relisten(client):
     rate = client.get("/rate").text
     assert first in rate
     client.post(first_action(rate, "/relisten"))
-    assert first not in client.get("/rate").text.split("дослушала по скробблам")[0]
+    assert first not in client.get("/rate").text.split("дослушано по скробблам")[0]
     assert first in client.get("/wishlist").text
 
 
@@ -70,3 +71,30 @@ def test_foreign_site_cannot_post(client):
 def test_only_wishlist(client):
     page = client.get("/?seed=1&onlywish=1&n=30").text
     assert page.count('class="tag">в моём списке') + page.count('class="tag">в вишлисте rym') == len(titles(page)) > 0
+
+
+def test_viz_views(client, db_copy):
+    db = store.connect()
+    with db:
+        db.execute("drop table if exists viz")
+    assert "ещё не собрано" in client.get("/viz").text
+    # an album title with </script> must not end the embedded json early
+    data = {"points": [{"a": "x", "t": "</script><b>", "r": 4.0, "m": 0, "c": None, "xy": [0, 0], "xyz": [0, 0, 0]}],
+            "islands": [], "mean": 3.5}
+    viz.save(db, {"taste": data, "graph": {"nodes": [], "edges": [], "mean": 3.5}, "time": {"days": {}, "tags": [], "months": []},
+                  "stats": {"hist": [], "islands": [], "changes": [], "n": 0, "mean": 3.5}})
+    for v in ("map", "3d", "graph", "time", "stats", "covers", "bogus"):
+        page = client.get(f"/viz?v={v}").text
+        assert 'id="viz-data"' in page and page.count("</script>") == 3, v
+
+
+def test_rated_elsewhere(client):
+    """«уже оценено»: the album leaves «оценить» and counts as rated (LP! on rym = OFFLINE! on streaming)"""
+    page = client.get("/rate").text
+    action = first_action(page, "/rated")
+    title = re.search(r"title=([^&]+)", action).group(1)
+    client.post(action)
+    db = store.connect()
+    key = re.search(r"key=([^&]+)", action).group(1)
+    assert db.execute("select 1 from my_rated where key = ?", (unquote_plus(key),)).fetchone()
+    assert f"action=\"/rated?{action.split('?', 1)[1]}" not in client.get("/rate").text.replace("&amp;", "&"), title

@@ -6,7 +6,7 @@ from difflib import SequenceMatcher
 JUNK_TAGS = re.compile(r"^(\d{4}s?|\d0s|seen live|albums? i own|favou?rites?|favou?rite albums?|my .*|best .*|awesome|love|amazing|beautiful|good|"
                        r"spotify|soundcloud|bandcamp|vinyl|cd|lp|ep|album|mixtape|releases?|under \d+ listeners|.*\d+ listeners|"
                        # insult/troll tags (last.fm users tag what they hate)
-                       r"govno|говно|кал|хуйня|shit|crap|trash|garbage|overrated|underrated|cringe|boring|meh|annoying|worst.*|pretentious|"
+                       r"govno|говно|кал|хуйня|ass|shit|crap|trash|garbage|overrated|underrated|cringe|boring|meh|annoying|worst.*|pretentious|"
                        r"fake .*|not .*|.*sucks?|garbage .*|shit .*)$")
 
 
@@ -28,6 +28,7 @@ def album_key(artist_key: str, title: str) -> str:
 def norm_title(t: str) -> str:
     """(...) / [...] are dropped whole: editions, "hosted by", soundtrack notes all differ between sources"""
     t = unicodedata.normalize("NFKC", t).casefold()
+    t = re.sub(r"\s+[-–]\s+(ep|single)\s*$", "", t)  # spotify / apple suffix: «♡ - EP» is rym's «♡»
     t = re.sub(r"\s*[\(\[][^)\]]*[\)\]]", "", t) or t
     t = re.sub(rf"\s*(:|-|–)\s*[^:–-]*{EDITION}.*$", "", t)
     return re.sub(r"[\W_]+", "", t) or t
@@ -51,6 +52,9 @@ NOT_A_RELEASE = re.compile(r"^(singles?|unreleased|leaks?|untitled)$|\b(leaks|un
 
 
 assert norm_title("with 2 (hosted by d9lton)") == norm_title("With 2") and norm_title("(What's the Story) Morning Glory?") != ""
+
+
+assert norm_title("♡ - EP") == norm_title("♡") and norm_title("once more - EP") == norm_title("Once More") and norm_title("Sleep") == "sleep"
 
 
 assert norm_title("Brat (Deluxe Edition)") == norm_title("BRAT") and norm_title("10,000 gecs") == "10000gecs"

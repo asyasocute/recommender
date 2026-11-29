@@ -1,77 +1,116 @@
-# rym — personal album recommender
+# recommender
 
-taste profile from rateyourmusic ratings + last.fm scrobbles → album recommendations, with a focus on niche music.
-design decisions, findings, eval numbers and status live in [NOTES.md](NOTES.md).
+a personal album recommender for one listener with niche taste: soundcloud / underground rap, hyperpop, korean indie and shoegaze, electronic, post-rock.
+it learns from [rateyourmusic](https://rateyourmusic.com) ratings (the official csv export) and [last.fm](https://www.last.fm) scrobbles, pulls candidates from several
+similar-artist graphs, ranks them against the taste profile and serves everything as a small local website.
+
+no accounts, no cloud: one sqlite file, a fastapi app on `127.0.0.1`, a handful of free apis.
+design decisions, experiments and every eval run are logged in [NOTES.md](NOTES.md).
+
+## what it does
+
+- **recommendations** with two sliders: «знакомое ↔ новое» (artists you know vs new ones) and «популярное ↔ малоизвестное» (big vs obscure).
+  «перемешать» draws a fresh set from the good part of the ranking. you can also filter by taste group, group the list, or limit it to your wishlist.
+  hovering an album shows **why** it's there: which of your artists it came through, your most similar rated albums, its tags.
+- **wishlist**: your own list (search box to add albums) plus the rym wishlist, both sorted by how well they fit. «дослушать» lists albums you started that the model thinks are worth finishing.
+- **to rate**: albums you marked as heard or finished according to scrobbles, but haven't rated on rym yet. ratings only happen on rym.
+- **map**: a 2d and a rotating 3d taste map (t-sne over album tags, colored by your rating, current recs as rings), an artist graph,
+  listening over time (scrobble calendar + genres per month), rating stats and a cover wall.
+- buttons on every album: хочу послушать / прослушано / не хочу / не слушано / переслушать / уже оценено. none of them is a taste signal; only ratings train the model.
+- albums that aren't on streaming (soundcloud-only mixtapes) are covered through last.fm.
+
+## how it works
+
+```
+rym csv export ─┐                       ┌─ last.fm similar artists
+last.fm scrobbles ┴─► taste seeds ──────┼─ deezer related artists
+                     (ratings, plays)   ├─ listenbrainz co-listening
+                                        ├─ feats / producers in your own scrobbles
+                                        └─ rym's own recommendations
+                                                 │ weighted reciprocal rank fusion
+                                                 ▼
+                     candidate artists → their albums (deezer, + last.fm for off-streaming releases)
+                                                 │ drop what you rated (fuzzy titles, other scripts, alias names)
+                                                 ▼
+                     rank: fit = artist affinity · tag similarity (tf-idf over last.fm tags) · stature
+                           + explore / niche knobs, fit floor, gumbel sampling, mmr diversity, one album per artist
+```
+
+- **stature** = how big a release is within the artist's own discography (last.fm plays, log scale), so a main album beats a b-sides comp.
+- **heard state** from scrobbles: finished (≥ 60% of tracks), started, or one track on repeat.
+- api answers are cached in sqlite and refreshed after 30 days; a failed refresh falls back to the old answer.
+
+## does it work
+
+album-level holdout: hide a fifth of the rated albums (and their scrobbles), rebuild everything without them, check where the hidden ones land among ~2400 candidates. 5 folds.
+
+| | liked albums in the top 100 | auc liked vs disliked |
+|---|---|---|
+| this model | **0.27** | 0.65 |
+| most popular first | 0.09 | 0.61 |
+| random | 0.01 | 0.52 |
+
+(5 folds, 184 liked and 85 disliked albums held out, 2026-11-29.)
+
+- soundcloud rap is the strongest segment (0.41 in the top 100); indie / electronic / everything else the weakest (0.16).
+- 38% of liked albums never become candidates at all: the main limit (details in NOTES.md).
+- robust to sloppy ratings: nudging 15% of them by ±1–1.5 stars keeps 76–92% of the top 50.
+- this only measures re-finding albums you found yourself. the honest signal for new music is the feedback counter under the recs (what gets marked хочу / прослушано / не хочу).
 
 ## setup
+
+needs [uv](https://docs.astral.sh/uv/) and python 3.12+.
 
 ```
 uv sync
 cp .env.example .env   # fill in, chmod 600
 ```
 
-`.env`: `RYM_USER`, `LASTFM_API_KEY`, `LASTFM_USER`, `GENIUS_TOKEN` (genius client access token; the client secret is not needed).
+`.env`:
+- `RYM_USER`: your rateyourmusic username (only used to find the export file).
+- `LASTFM_API_KEY`, `LASTFM_USER`: [last.fm api account](https://www.last.fm/api/account/create).
+- `GENIUS_TOKEN`: optional, genius client access token (experimental producer graph, not used in ranking).
 
-## rym
+first run:
 
-no automated requests to rateyourmusic.com (account-ban risk, see NOTES.md). to update ratings: rate on rym → profile → export your data → csv lands in ~/Downloads → «обновить данные» on the site.
-94 release pages saved earlier stay in `cache/html/` (not committed; the old fetcher is not part of this repo).
+1. rym → your profile → export your data → the csv lands in `~/Downloads`.
+2. `uv run python -m recommender.sync` (imports ratings, fetches scrobbles).
+3. `uv run python -m recommender.candidates --rebuild` (first build makes a few thousand cached api calls, give it a while).
+4. `uv run python -m recommender.web` → http://127.0.0.1:8000
 
-## everyday use
+after that, «обновить данные» on the site does steps 2–3 (and the map) with the newest export.
 
-```
-uv run python -m recommender.web      # http://127.0.0.1:8000
-```
+the app never sends requests to rateyourmusic.com: scraping it risks the account, so ratings come only from the export.
 
-tabs:
-- **рекомендации**: sliders «знакомое ↔ новое» (url param explore) and «популярное ↔ малоизвестное» (niche), taste-mode filter, «по группам», hover card «почему», «перемешать», hide-my-list checkbox, feedback metric at the bottom.
-- **хочу послушать**: my list (add by hand: «artist — album» per line), rym wishlist, дослушать (started albums the model thinks fit).
-- **оценить**: marked «слушала» or finished by scrobbles, not rated yet; «хочу переслушать» moves an album back to my list.
-- **скрыто**: «не хочу».
-
-buttons per album: хочу послушать / слушала / не хочу. none of them is a taste signal; only rym ratings train the model.
-
-## pipeline (cli)
+## commands
 
 ```
-uv run python -m recommender.sync [--offline]        # newest rym export → ratings (+history), cached release pages, scrobbles
-uv run python -m recommender.candidates --rebuild    # rebuild the candidate pool + heard list (without --rebuild: just rank)
-uv run python -m recommender.evaluate                # artist-level holdout recall@k per candidate source
-uv run python -m recommender.evaluate albums         # album-level holdout of the full pipeline + random / popularity baselines
-uv run python -m recommender.clients.genius          # genius producer/feature graph (crawl + preview; not in the fusion yet)
-uv run python -m recommender.clients.listenbrainz    # listenbrainz lb-radio (crawl + preview)
+uv run python -m recommender.web                     # the site
+uv run python -m recommender.sync [--offline]        # newest rym export → ratings (+ history), scrobbles
+uv run python -m recommender.candidates --rebuild    # rebuild the candidate pool (without --rebuild: print the top)
+uv run python -m recommender.viz                     # rebuild the map data
+uv run python -m recommender.evaluate albums         # album-level holdout + baselines (~10 min, cached in data/eval_pools.json)
+uv run python -m recommender.evaluate                # artist-level recall@k per candidate source
+uv run python -m recommender.spotify_import          # spotify playlists → wishlist (ids in the file)
+uv run pytest                                        # on a temp copy of the db, no network
 ```
-
-tests (on a temp copy of the db, no network): `uv run pytest`.
-
-nothing is baked in: everything is recomputed from the db. scrobbles: drop last.fm export dumps as `data/scrobbles-*.json` and run sync.
 
 ## layout
 
 ```
 recommender/
-  paths.py          repo-root paths (data/, cache/, .env)
-  store.py          sqlite schema (data/music.db)
-  sync.py           rym csv export → ratings; cached rym pages → releases; scrobbles
-  rym.py            rym parsers (only the cached release pages are parsed now)
-  text.py           title normalization, tag junk, non-album / non-artist filters, «artist — album» parsing
-  sources.py        taste seeds, my library, last.fm similar, scrobble collab/producer graph, weighted rank fusion
-  clients/          lastfm.py, deezer.py, listenbrainz.py, genius.py — api clients (+ their candidate sources)
-  candidates.py     candidate pool: fused artists → deezer albums → tags → taste profile, stature, modes, «почему»
-  heard.py          finished / started / on-repeat from scrobbles
-  rank.py           fit, explore / niche, sampling, mmr diversity
-  evaluate.py       artist-level and album-level holdout eval, robustness to rating noise
-  web/              app.py (fastapi, server-rendered), static/style.css, static/app.js
-experimental/       taste.py (nmf on rym descriptors), bandcamp.py (buyer-overlap prototype) — not used by the app
+  paths.py, store.py   repo paths, sqlite schema (data/music.db)
+  sync.py, rym.py      rym csv export → ratings; parsers for saved rym pages
+  text.py              title normalization, junk tags, non-album filters
+  sources.py           taste seeds, library, candidate sources, rank fusion
+  clients/             last.fm, deezer, listenbrainz, genius (api clients + their sources)
+  candidates.py        candidate pool, taste profile, stature, taste groups, «почему»
+  heard.py             finished / started / on repeat from scrobbles
+  rank.py              fit, knobs, sampling, diversity
+  evaluate.py          holdout evals, robustness to rating noise
+  viz.py               data for the map tab
+  web/                 fastapi app, static css / js
+experimental/          prototypes not used by the app
 ```
 
-## db
-
-- `ratings`, `rating_history`: current rym collection and every change seen across syncs.
-- `releases`: parsed rym pages (94). `scrobbles`.
-- `lastfm_cache`, `api_cache`: raw api responses (api_cache keys `deezer:` / `genius:` / `lb:` / `mb:`).
-- `pool`, `heard`: candidate pool and scrobbled-unrated albums with heard state (rebuilt by «обновить данные»).
-- `my_wishlist`, `my_heard`, `my_skip`, `my_unheard`: the site's «хочу» / «слушала» / «не хочу» / «не слушала» (key `artist_key|norm_title`).
-- `seen`: albums the recs page showed (first time), for the feedback metric.
-
-api caches expire for things that change: deezer artist/related/search and last.fm similar/top albums after 30 days, listenbrainz similar after 30 days; a failed refresh falls back to the old answer.
+`data/` (db, exports) and `cache/` are local and not in the repo.

@@ -11,7 +11,7 @@ from recommender.text import NOT_A_RELEASE, norm_title
 HEARD_MIN_TRACKS = 3  # this many distinct scrobbled tracks = "i've heard it, just never rated it"
 
 
-FINISHED = 0.6     # share of an album's tracks scrobbled → «дослушала», hidden from recs
+FINISHED = 0.6     # share of an album's tracks scrobbled → «дослушано», hidden from recs
 
 
 REPEAT_PLAYS = 8   # one track this many times while the rest is barely touched → «трек на репите»

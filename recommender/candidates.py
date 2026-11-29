@@ -166,6 +166,7 @@ def build_pool(db) -> list[dict]:
 
     # a long, distinctive title i rated counts as rated under any artist name (black kray = sickboyrari = …)
     rated_titles = {t for (_, t), item in lib.items() if item["rating"] is not None and len(t) >= 8}
+    aliases: set[tuple[str, str]] = set()  # (artist key, latin title) of albums i rated under a native-script title
     pool, seen_ids, no_deezer = [], set(), []  # collabs show up under every participating artist
     for i, (k, a) in enumerate(artists.items()):
         d = dz.find_artist(a["queries"])
@@ -182,8 +183,11 @@ def build_pool(db) -> list[dict]:
         mine = {t for (ak, t) in lib if ak == k}
         rated_here = {t for (ak, t), item in lib.items() if item["rating"] is not None and _same_artist(ak, k)} | rated_titles
         rated_aliases = _rated_aliases(dz, d, [lib[(k, t)]["title"] for t in mine - best.keys() if lib[(k, t)]["rating"] is not None])
+        aliases.update((k, t) for t in rated_aliases)
         st = stature(fm, a["queries"] + [d["name"]])
         picks = []
+        # tried ordering by last.fm stature instead of deezer fans (2026-11-29): in_pool 0.65 → 0.67 but top100 0.33 → 0.31,
+        # the extra main albums of known artists include ones i rated low and crowd the top. kept fans
         for t, al in sorted(best.items(), key=lambda kv: -kv[1]["fans"]):
             lib_item = lib.get((k, t))
             if lib_item and lib_item["rating"] is not None or t in rated_aliases or any(same_title(t, r) for r in rated_here):
@@ -272,7 +276,8 @@ def build_pool(db) -> list[dict]:
             p["rym"] = info
 
     # one last rated check over everything, whatever path an album came in by (my list, spotify playlists, started albums…)
-    rated_by_artist = [(ak, t) for (ak, t), item in lib.items() if item["rating"] is not None]
+    save_rated_aliases(db, aliases)  # the site's «оценить» uses them too
+    rated_by_artist, _ = rated_index(db, lib)
     pool[:] = [p for p in pool if not is_rated(p["artist_key"], norm_title(p["title"]), rated_by_artist, rated_titles)]
 
     _attach_heard(db, seeds, pool, dz, fm)
@@ -361,6 +366,22 @@ def resolve_rym_rec(dz: Deezer, fm: LastFM, seeds: sources.Seeds, rec: dict) -> 
     found = found if found and found["found"] else {"artist": rec["artist"], "title": rec["title"], "cover": None, "url": None}
     k = sources.norm(found["artist"])
     return album_key(seeds.alias.get(k, k), found["title"]), rec | {"rym_url": rec.get("url")} | {k2: found[k2] for k2 in ("artist", "title", "cover", "url")}
+
+
+def save_rated_aliases(db, aliases):
+    with db:
+        db.execute("delete from rated_alias")
+        db.executemany("insert into rated_alias values (?,?)", sorted(aliases))
+
+
+def rated_index(db, lib) -> tuple[list[tuple[str, str]], set[str]]:
+    """(artist key, norm title) of every rated album incl. native-script aliases from the last rebuild, and the long
+    titles that count under any artist: the inputs of is_rated"""
+    by_artist = [(ak, t) for (ak, t), item in lib.items() if item["rating"] is not None]
+    titles = {t for _, t in by_artist if len(t) >= 8}
+    by_artist += [tuple(r) for r in db.execute("select artist_key, title from rated_alias")]
+    by_artist += [tuple(r[0].split("|", 1)) for r in db.execute("select key from my_rated")]  # «уже оценила» on the site
+    return by_artist, titles
 
 
 def save_pool(db, pool):

@@ -46,3 +46,27 @@ label.slider { gap:6px; }
 label.slider .end { color:var(--muted); font-size:12px; }
 input.find { width:100%; box-sizing:border-box; font:inherit; padding:6px 8px; margin:8px 0 0; color:var(--fg); background:var(--bg);
              border:1px solid var(--line); border-radius:3px; }
+.sub { display:flex; gap:6px; flex-wrap:wrap; color:var(--muted); margin:0 0 12px; }
+.sub a { text-decoration:none; color:var(--muted); }
+.sub a.on { color:var(--fg); font-weight:600; }
+/* viz colors: rating = diverging red ↔ gray ↔ blue around my mean; series = default categorical order */
+:root { --neg:#e34948; --mid:#b9b8b3; --pos:#2a78d6; --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --s5:#e87ba4; --s6:#008300; --s7:#6250d6; --s8:#8a8984;
+        --h1:#cde2fb; --h2:#86b6ef; --h3:#3987e5; --h4:#1c5cab; --h5:#0d366b; }
+@media (prefers-color-scheme: dark) { :root { --neg:#e66767; --mid:#5a5a56; --pos:#3987e5; --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --s5:#d55181;
+        --s6:#008300; --s7:#9085e9; --s8:#6f6e69; --h1:#184f95; --h2:#256abf; --h3:#3987e5; --h4:#6da7ec; --h5:#b7d3f6; } }
+.viz { position:relative; user-select:none; }
+.viz svg, .viz canvas { display:block; width:100%; }
+.viz text { fill:var(--fg); font-size:11px; }
+.viz text.muted { fill:var(--muted); }
+.viz .legend { display:flex; gap:14px; flex-wrap:wrap; align-items:center; color:var(--muted); font-size:12px; margin:0 0 8px; }
+.viz .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:-1px; }
+.viz .legend i.ring { border-radius:50%; border:1.5px solid var(--fg); width:8px; height:8px; }
+.viz .ramp { display:inline-block; width:90px; height:8px; border-radius:2px; vertical-align:0; margin:0 5px; background:linear-gradient(90deg, var(--neg), var(--mid), var(--pos)); }
+.tip { display:none; position:fixed; z-index:20; pointer-events:none; max-width:300px; background:var(--bg); border:1px solid var(--line);
+       box-shadow:0 4px 16px rgba(0,0,0,.15); padding:6px 8px; font-size:12px; }
+.tip img { width:64px; height:64px; float:left; margin:0 8px 4px 0; }
+.tip .m { display:block; }
+.covers { display:flex; flex-wrap:wrap; gap:4px; margin:4px 0 0; }
+.covers img, .covers span.no { width:58px; height:58px; border-radius:2px; }
+.covers span.no { display:flex; align-items:center; justify-content:center; text-align:center; font-size:9px; overflow:hidden; color:var(--muted); border:1px solid var(--line); box-sizing:border-box; }
+.viz table td { padding:4px 6px; }

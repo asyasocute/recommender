@@ -1,4 +1,5 @@
 """local web ui. uv run python -m recommender.web → http://127.0.0.1:8000 (css/js in static/)"""
+import json
 import random
 import threading
 import traceback
@@ -11,7 +12,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from recommender import candidates, heard, rank, rym, sources, store, sync, text
+from recommender import candidates, heard, rank, rym, sources, store, sync, text, viz
 from recommender.clients import deezer
 
 app = FastAPI()
@@ -29,15 +30,15 @@ REROLL_TAU = 0.10
 VIA_LABELS = {"you": "твой артист (по оценкам и прослушиваниям)", "wishlist": "артист из вишлиста", "rym": "рекомендации rym"}
 
 
-TABS = (("/", "рекомендации"), ("/wishlist", "хочу послушать"), ("/rate", "оценить"), ("/hidden", "скрыто"))
+TABS = (("/", "рекомендации"), ("/wishlist", "хочу послушать"), ("/rate", "оценить"), ("/hidden", "скрыто"), ("/viz", "карта"))
 
 
 def _counts(db) -> dict[str, int]:
-    rated = _rated_keys(db)
+    rated = _rated(db)
     return {
         "/wishlist": db.execute("select count(*) from my_wishlist").fetchone()[0]
                      + db.execute("select count(*) from ratings where wishlist = 1 and rating is null").fetchone()[0],
-        "/rate": sum(r[0] not in rated for r in db.execute("select key from my_heard")),
+        "/rate": sum(not rated(r[0]) for r in db.execute("select key from my_heard")),
         "/hidden": db.execute("select count(*) from my_skip").fetchone()[0],
     }
 
@@ -75,9 +76,12 @@ def _mine(db) -> set[str]:
     return {r[0] for r in db.execute("select key from my_wishlist")}
 
 
-def _rated_keys(db) -> set[str]:
-    lib = sources.library(db, sources.Seeds(db))
-    return {text.album_key(ak, t) for (ak, t), item in lib.items() if item["rating"] is not None}
+def _rated(db):
+    """key → already rated? the pool's rule (spelling variants, rym vs streaming artist names, long titles under any
+    artist), so «оценить» doesn't list albums the recs already treat as rated"""
+    by_artist, titles = candidates.rated_index(db, sources.library(db, sources.Seeds(db)))
+    exact = {text.album_key(ak, t) for ak, t in by_artist}
+    return lambda key: key in exact or candidates.is_rated(*key.split("|", 1), by_artist, titles)
 
 
 def _unheard(db) -> set[str]:
@@ -85,7 +89,7 @@ def _unheard(db) -> set[str]:
 
 
 def _skipped(db) -> set[str]:
-    """hidden from recs: «не хочу» and «слушала»"""
+    """hidden from recs: «не хочу» and «прослушано»"""
     return {r[0] for r in db.execute("select key from my_skip union select key from my_heard")}
 
 
@@ -120,7 +124,7 @@ def _why(r):
     lines.append(f"<b>в дискографии:</b> {'главный релиз' if st >= 0.8 else 'заметный релиз' if st >= 0.5 else 'второстепенный релиз'}"
                  f" ({st:.2f}) · fit {r['fit']:.2f} · новизна {r['novelty']:.2f} · нишевость {r['obscurity']:.2f}")
     if r.get("heard"):
-        lines.append(f"<b>скробблы:</b> слушала {r['heard']} тр. с этого альбома")
+        lines.append(f"<b>скробблы:</b> прослушано {r['heard']} тр. с этого альбома")
     return '<div class="why">' + "".join(f"<div>{x}</div>" for x in lines) + "</div>"
 
 
@@ -131,9 +135,9 @@ def _heard_tag(r) -> str:
         t, plays = r["top_track"]
         return f'<span class="tag">«{escape(t)}» на репите ({plays}×), остальное {frac} тр.</span>'
     if st == "started":
-        return f'<span class="tag">начала: {frac} тр.</span>'
+        return f'<span class="tag">начато: {frac} тр.</span>'
     if st == "finished" or n:
-        return f'<span class="tag">слушала {frac} тр.</span>'
+        return f'<span class="tag">прослушано {frac} тр.</span>'
     return ""
 
 
@@ -160,7 +164,7 @@ def _rows(recs, mine, back, numbered=True):
         act = "" if r["wishlist"] and key not in mine else (
             f'<form class="inline" method="post" action="{escape(action)}" data-want="{escape(want_qs)}"><button class="small">{label}</button></form>')
         skip_qs = urlencode({"key": key, "artist": r["artist"], "title": r["title"], "back": back})
-        act += f'<form class="inline" method="post" action="/heard?{escape(skip_qs)}"><button class="small">слушала</button></form>'
+        act += f'<form class="inline" method="post" action="/heard?{escape(skip_qs)}"><button class="small">прослушано</button></form>'
         act += f'<form class="inline" method="post" action="/skip?{escape(skip_qs)}"><button class="small">не хочу</button></form>'
         meta = " · ".join(escape(x) for x in (r["year"], r["type"], f"{r['fans']} fans" if r["deezer_url"] else "") if x)
         out.append(
@@ -250,7 +254,7 @@ def _feedback(db, days=30) -> str:
         pct = lambda x: f"{100 * x / n:.0f}%"
         marked = want + heard + skip
         hit = f" · из отмеченных «не хочу» {100 * skip / marked:.0f}%" if marked else ""
-        lines.append(f"{label}: показано {n}, хочу {want} ({pct(want)}), слушала {heard} ({pct(heard)}), не хочу {skip} ({pct(skip)}){hit}")
+        lines.append(f"{label}: показано {n}, хочу {want} ({pct(want)}), прослушано {heard} ({pct(heard)}), не хочу {skip} ({pct(skip)}){hit}")
     return f"за {days} дней — " + " · ".join(lines) if lines else ""
 
 
@@ -286,7 +290,8 @@ def _pool_index(db):
 
 def _relisten_btn(r, back):
     qs = escape(urlencode({"key": r["key"], "artist": r["artist"], "title": r["title"], "back": back}))
-    return f'<form class="inline" method="post" action="/relisten?{qs}"><button class="small">переслушать</button></form>'
+    return (f'<form class="inline" method="post" action="/relisten?{qs}"><button class="small">переслушать</button></form>'
+            f'<form class="inline" method="post" action="/rated?{qs}"><button class="small">уже оценено</button></form>')
 
 
 def _plain_row(r, note, action, label, back, relisten=False):
@@ -305,8 +310,9 @@ TODO_SHOWN = 100
 def wishlist():
     db = store.connect()
     scored, by_key = _pool_index(db)
-    # best fit first; albums the pool doesn't have (yet) at the end, newest first
-    mine = sorted(db.execute("select * from my_wishlist order by added_at desc").fetchall(),
+    rated, skipped = _rated(db), _skipped(db)
+    # best fit first; albums the pool doesn't have (yet) at the end, newest first. rated ones drop out (rows stay in the table)
+    mine = sorted((r for r in db.execute("select * from my_wishlist order by added_at desc") if not rated(r["key"])),
                   key=lambda r: -by_key[r["key"]]["score"] if r["key"] in by_key else 9)
     mine_keys = {r["key"] for r in mine}
     hidden = _skipped(db)
@@ -319,11 +325,10 @@ def wishlist():
         k = text.album_key(p["artist_key"], p["title"])
         if k not in mine_keys and k not in hidden:
             rym.setdefault(k, p)
-    rated, skipped = _rated_keys(db), _skipped(db)
     started = {}
     for p in sorted(scored, key=lambda p: -p["score"]):
         k = text.album_key(p["artist_key"], p["title"])
-        if p.get("heard_state") in ("started", "repeat") and k not in rated | skipped:
+        if p.get("heard_state") in ("started", "repeat") and k not in skipped and not rated(k):
             started.setdefault(k, p)
     todo = [p for p in started.values() if p["keep"]]  # only the ones the model thinks fit me
     todo_rows = _rows(todo[:TODO_SHOWN], mine_keys, "/wishlist", numbered=False)
@@ -335,7 +340,7 @@ def wishlist():
 <table>{"".join(rows) or '<tr><td class="m">пусто — жми «хочу послушать» в рекомендациях</td></tr>'}</table>
 <h2>вишлист на rym ({len(rym)} из {rym_n})</h2><div class="m">из последнего экспорта, меняется на самом rym; сверху то, что лучше подходит по вкусу</div>
 <table>{_rows(list(rym.values()), mine_keys, "/wishlist", numbered=False)}</table>
-<h2>дослушать ({len(todo)})</h2><div class="m">начала (меньше {int(heard.FINISHED * 100)}% треков по скробблам) и альбом подходит тебе по модели; сверху то, что подходит лучше.
+<h2>дослушать ({len(todo)})</h2><div class="m">начато (меньше {int(heard.FINISHED * 100)}% треков по скробблам) и альбом подходит тебе по модели; сверху то, что подходит лучше.
  ещё {len(started) - len(todo)} начатых не подходят — не показаны</div>
 <table>{todo_rows}</table>""")
 
@@ -351,9 +356,10 @@ def _heard_row(h, cover=None, remove=False, confirm=False):
 
 def _confirm_btns(h):
     qs = escape(urlencode({"key": h["key"], "artist": h["artist"], "title": h["title"], "back": "/rate"}))
-    return (f'<td class="act"><form class="inline" method="post" action="/heard?{qs}"><button class="small">слушала</button></form>'
+    return (f'<td class="act"><form class="inline" method="post" action="/heard?{qs}"><button class="small">прослушано</button></form>'
             f'<form class="inline" method="post" action="/relisten?{qs}"><button class="small">переслушать</button></form>'
-            f'<form class="inline" method="post" action="/notheard?{qs}"><button class="small">не слушала</button></form></td>')
+            f'<form class="inline" method="post" action="/notheard?{qs}"><button class="small">не слушано</button></form>'
+            f'<form class="inline" method="post" action="/rated?{qs}"><button class="small">уже оценено</button></form></td>')
 
 
 def _remove_btn(h):
@@ -364,23 +370,25 @@ def _remove_btn(h):
 @app.get("/rate", response_class=HTMLResponse)
 def rate():
     db = store.connect()
-    rated = _rated_keys(db)
+    rated = _rated(db)
     _, by_key = _pool_index(db)
-    marked = [r for r in db.execute("select * from my_heard order by added_at desc") if r["key"] not in rated]
+    marked = [r for r in db.execute("select * from my_heard order by added_at desc") if not rated(r["key"])]
     marked_rows = []
     for r in marked:
         p = by_key.get(r["key"])
         r = dict(r) | {"cover": p.get("cover") if p else None}
-        marked_rows.append(_plain_row(r, f"отметила {r['added_at'][:10]}", "/unheard", "не слушала", "/rate", relisten=True))
+        marked_rows.append(_plain_row(r, f"отмечено {r['added_at'][:10]}", "/unheard", "не слушано", "/rate", relisten=True))
     marked_keys = {r["key"] for r in marked}
     finished = [h for h in heard.load_heard(db)
-                if h["state"] == "finished" and h["key"] not in rated | marked_keys | _unheard(db) | _skipped(db) | _mine(db)]
+                if h["state"] == "finished" and h["key"] not in marked_keys | _unheard(db) | _skipped(db) | _mine(db) and not rated(h["key"])]
+    # a collab is scrobbled under each artist credit (D&G by bladee / ecco2k / thaiboy): one row per title
+    finished = list({text.norm_title(h["title"]): h for h in reversed(finished)}.values())[::-1]  # first one per title wins
     heard_rows = [_heard_row(h, h.get("cover") or (by_key.get(h["key"]) or {}).get("cover"), confirm=True) for h in finished]
     return _page(db, "/rate", "оценить", f"""
 <p class="hint">оцени на rym (ссылка «rym» у каждого альбома), потом скачай экспорт и нажми «обновить» в рекомендациях — оценённое отсюда уйдёт само и попадёт в модель.</p>
-<h2>отметила «слушала» ({len(marked)})</h2>
-<table>{"".join(marked_rows) or '<tr><td class="m">пусто — жми «слушала» в рекомендациях</td></tr>'}</table>
-<h2>дослушала по скробблам, но не оценила ({len(finished)})</h2><div class="m">от {int(heard.FINISHED * 100)}% треков альбома, оценки на rym нет</div>
+<h2>отмечено «прослушано» ({len(marked)})</h2>
+<table>{"".join(marked_rows) or '<tr><td class="m">пусто — жми «прослушано» в рекомендациях</td></tr>'}</table>
+<h2>дослушано по скробблам, но не оценено ({len(finished)})</h2><div class="m">от {int(heard.FINISHED * 100)}% треков альбома, оценки на rym нет</div>
 <table>{"".join(heard_rows)}</table>""")
 
 
@@ -395,6 +403,27 @@ def hidden():
     return _page(db, "/hidden", "скрыто", f"""
 <h2>не хочу слушать ({len(rows)})</h2><div class="m">скрыто из рекомендаций; «вернуть» — снова показывать</div>
 <table>{"".join(rows) or '<tr><td class="m">пусто</td></tr>'}</table>""")
+
+
+VIEWS = (("map", "карта вкуса"), ("3d", "3d"), ("graph", "артисты"), ("time", "слушание"), ("stats", "оценки"), ("covers", "обложки"))
+VIEW_DATA = {"map": "taste", "3d": "taste", "covers": "taste", "graph": "graph", "time": "time", "stats": "stats"}
+
+
+@app.get("/viz", response_class=HTMLResponse)
+def viz_page(v: str = "map"):
+    db = store.connect()
+    v = v if v in VIEW_DATA else "map"
+    sub = " · ".join(f'<a href="/viz?v={k}" class="{"on" if k == v else ""}">{label}</a>' for k, label in VIEWS)
+    built = viz.load(db)
+    if not built:
+        body = '<div class="m">ещё не собрано: «обновить данные» на рекомендациях или <code>uv run python -m recommender.viz</code></div>'
+    else:
+        at, data = built
+        payload = json.dumps(data[VIEW_DATA[v]], ensure_ascii=False).replace("</", "<\\/")
+        body = (f'<div class="viz" id="viz" data-view="{v}"></div><div class="tip" id="tip"></div>'
+                f'<script type="application/json" id="viz-data">{payload}</script>'
+                f'<div class="fresh">собрано {at[:16].replace("T", " ")} utc</div><script src="/static/viz.js"></script>')
+    return _page(db, "/viz", "карта", f'<div class="sub">{sub}</div>{body}')
 
 
 def _safe_back(back: str) -> str:
@@ -459,7 +488,7 @@ def find(q: str = ""):
         more.append(f'<tr><td class="n"></td><td>{img}</td><td><div><span class="t">{escape(r["title"])}</span> — {escape(r["artist"])}</div>'
                     f'<div class="m">{escape(al.get("record_type", ""))} · {_links(r["url"])} · нет в кандидатах</div></td><td class="act">{btn}</td></tr>')
     out = _rows(hits, mine, "/wishlist", numbered=False) + "".join(more)
-    return out or '<tr><td class="m">ничего не нашла</td></tr>'
+    return out or '<tr><td class="m">ничего не найдено</td></tr>'
 
 
 @app.post("/unwant")
@@ -492,6 +521,16 @@ def mark_heard(key: str, artist: str, title: str, back: str = "/"):
 def unmark_heard(key: str, back: str = "/"):
     db = store.connect()
     with db:
+        db.execute("delete from my_heard where key = ?", (key,))
+    return RedirectResponse(_safe_back(back), status_code=303)
+
+
+@app.post("/rated")
+def rated_elsewhere(key: str, artist: str = "", title: str = "", back: str = "/"):
+    """rated on rym under a title we can't match (LP! = OFFLINE!): counts as rated from now on"""
+    db = store.connect()
+    with db:
+        db.execute("insert or ignore into my_rated values (?,?,?,?)", (key, artist, title, datetime.now(timezone.utc).isoformat(timespec="seconds")))
         db.execute("delete from my_heard where key = ?", (key,))
     return RedirectResponse(_safe_back(back), status_code=303)
 
@@ -531,6 +570,7 @@ def _sync_job():
         sync.sync_releases(db)
         sync.import_scrobbles(db, online=True)
         candidates.save_pool(db, candidates.build_pool(db))
+        viz.save(db, viz.build(db))
         state["log"] = "обновлено"
     except BaseException as e:  # SystemExit from sync carries a user-facing message
         state["log"] = f"ошибка: {e}"

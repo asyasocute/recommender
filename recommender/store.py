@@ -77,6 +77,15 @@ create table if not exists seen (
     key text primary key,
     first_shown_at text not null
 );
+-- "already rated": rated on rym under another title (LP! = OFFLINE!), counts as rated everywhere
+create table if not exists my_rated (
+    key text primary key,
+    artist text not null,
+    title text not null,
+    added_at text not null
+);
+-- (artist key, norm title) of albums rated under a native-script title, found by the last pool rebuild
+create table if not exists rated_alias (artist_key text, title text, primary key (artist_key, title));
 -- "not heard": overrides scrobble-based heard detection (scrobbles were wrong)
 create table if not exists my_unheard (
     key text primary key,
