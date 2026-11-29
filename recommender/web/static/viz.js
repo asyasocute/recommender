@@ -38,51 +38,88 @@ function nearest(e, box, pts, maxd = 14) {
   return best;
 }
 
-// ---- 2d taste map ----
+// ---- taste map, shared by 2d and 3d: colour = taste island (my 7 best-rated islands get a hue, the rest gray), size = my rating ----
+const byLove = () => [...D.islands].sort((a, b) => b.avg - a.avg);
+function islandStyle() {
+  const big = byLove(), hue = {};
+  big.forEach((isl, i) => { hue[isl.m] = i < 7 ? css('--s' + (i + 1)) : css('--s8'); });
+  return {hue, color: (p, byRating) => byRating ? ratingColor(p.r, D.mean) : (hue[p.m] ?? css('--s8')),
+          radius: p => p.rec ? 5 : 2.5 + 4.5 * Math.max(0, (p.r - 0.5) / 4.5)};
+}
+function mapLegend(extra) {
+  const st = islandStyle(), big = byLove();
+  const lg = legend([...big.slice(0, 7).map(i => `<span title="средняя оценка ${i.avg}, ${i.n} альбомов"><i style="background:${st.hue[i.m]}"></i>${esc(i.label)}</span>`),
+                     big.length > 7 ? `<span title="острова с оценками пониже"><i style="background:${css('--s8')}"></i>остальное</span>` : '',
+                     '<span>размер — твоя оценка</span>', '<span><i class="ring"></i>текущие рекомендации</span>', ...(extra || [])]);
+  return lg;
+}
+
+function hull(pts) {  // convex hull (monotone chain) of [x, y] pairs
+  pts = [...pts].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]), lo = [], up = [];
+  for (const p of pts) { while (lo.length > 1 && cross(lo[lo.length - 2], lo[lo.length - 1], p) <= 0) lo.pop(); lo.push(p); }
+  for (const p of pts.reverse()) { while (up.length > 1 && cross(up[up.length - 2], up[up.length - 1], p) <= 0) up.pop(); up.push(p); }
+  return lo.slice(0, -1).concat(up.slice(0, -1));
+}
+
 function map() {
-  const pts = D.points, w = W(), h = Math.round(w * 0.72), pad = 16;
-  const lg = legend([ratingLegend(D.mean), '<span><i class="ring"></i>текущие рекомендации</span>']);
-  let showRecs = true, showLabels = true;
-  lg.append(toggle('рекомендации', true, v => { showRecs = v; draw(); }), toggle('подписи островов', true, v => { showLabels = v; draw(); }));
+  const pts = D.points, w = W(), h = Math.round(w * 0.75), pad = 22, st = islandStyle();
+  let showRecs = true, byRating = false, hot = null;
+  const lg = mapLegend();
+  lg.append(toggle('рекомендации', true, v => { showRecs = v; draw(); }), toggle('цвет по оценке', false, v => { byRating = v; draw(); }));
   const s = svg(w, h); root.appendChild(s);
   for (const p of pts) { p.sx = pad + p.xy[0] * (w - 2 * pad); p.sy = pad + p.xy[1] * (h - 2 * pad); }
-  let hot = null;
+  // island shapes: hull of the core of each island (points within 1.6× the median distance to its centre)
+  const shapes = D.islands.map(isl => {
+    const own = pts.filter(p => p.m === isl.m && !p.rec);
+    const cx = own.reduce((a, p) => a + p.sx, 0) / own.length, cy = own.reduce((a, p) => a + p.sy, 0) / own.length;
+    const d = own.map(p => Math.hypot(p.sx - cx, p.sy - cy)), med = [...d].sort((a, b) => a - b)[Math.floor(d.length / 2)];
+    const core = own.filter((p, i) => d[i] <= 1.6 * med).map(p => [p.sx, p.sy]);
+    return {isl, cx, cy, hull: core.length >= 3 ? hull(core) : null};
+  });
   function draw() {
     s.replaceChildren();
+    const focus = hot ? hot.m : null;
+    for (const sh of shapes) if (sh.hull) {
+      const on = focus === sh.isl.m;
+      el('path', {d: 'M' + sh.hull.map(q => q.join(',')).join('L') + 'Z', fill: st.hue[sh.isl.m], 'fill-opacity': on ? 0.16 : 0.07,
+                  stroke: st.hue[sh.isl.m], 'stroke-opacity': on ? 0.5 : 0.2, 'stroke-width': 18, 'stroke-linejoin': 'round'}, s);
+    }
     for (const p of pts) {
       if (p.rec && !showRecs) continue;
-      const big = p === hot ? 2 : 0;
-      if (p.rec) el('circle', {cx: p.sx, cy: p.sy, r: 5 + big, fill: 'none', stroke: css('--fg'), 'stroke-width': 1.5}, s);
-      else el('circle', {cx: p.sx, cy: p.sy, r: 4.5 + big, fill: ratingColor(p.r, D.mean), stroke: css('--bg'), 'stroke-width': 1}, s);
+      const dim = focus != null && p.m !== focus ? 0.25 : 1, r = st.radius(p) + (p === hot ? 2 : 0);
+      if (p.rec) el('circle', {cx: p.sx, cy: p.sy, r, fill: 'none', stroke: css('--fg'), 'stroke-width': 1.5, opacity: dim}, s);
+      else el('circle', {cx: p.sx, cy: p.sy, r, fill: st.color(p, byRating), stroke: css('--bg'), 'stroke-width': 1, opacity: dim}, s);
     }
     const placed = [];
-    if (showLabels) for (const i of [...D.islands].sort((a, b) => b.n - a.n)) {
-      let x = pad + i.xy[0] * (w - 2 * pad), y = pad + i.xy[1] * (h - 2 * pad);
-      while (placed.some(([px, py]) => Math.abs(px - x) < 120 && Math.abs(py - y) < 14)) y += 14;  // nudge down past overlapping labels
-      placed.push([x, y]);
-      const t = el('text', {x, y, 'text-anchor': 'middle', 'font-weight': 600, 'paint-order': 'stroke', stroke: css('--bg'), 'stroke-width': 4}, s);
-      t.textContent = i.label;
+    for (const sh of [...shapes].sort((a, b) => b.isl.n - a.isl.n)) {
+      let y = sh.cy;
+      while (placed.some(([px, py]) => Math.abs(px - sh.cx) < 120 && Math.abs(py - y) < 15)) y += 15;
+      placed.push([sh.cx, y]);
+      const t = el('text', {x: sh.cx, y, 'text-anchor': 'middle', 'font-weight': 600, 'paint-order': 'stroke', stroke: css('--bg'), 'stroke-width': 4,
+                            opacity: focus != null && focus !== sh.isl.m ? 0.35 : 1}, s);
+      t.textContent = sh.isl.label;
     }
   }
   draw();
   s.addEventListener('mousemove', e => {
     const p = nearest(e, s, pts.filter(p => showRecs || !p.rec));
     if (p !== hot) { hot = p; draw(); }
-    tip(e, p && albumTip(p));
+    const isl = p && D.islands.find(i => i.m === p.m);
+    tip(e, p && albumTip(p) + (isl ? `<span class="m">остров «${esc(isl.label)}»: ${isl.n} альбомов, средняя ${isl.avg}</span>` : ''));
   });
   s.addEventListener('mouseleave', e => { hot = null; draw(); tip(e); });
 }
 
-// ---- 3d taste cloud: drag to rotate, wheel to zoom ----
+// ---- 3d: drag to rotate, wheel to zoom; far points fade so depth reads ----
 function cloud() {
-  const pts = D.points, w = W(), h = Math.round(w * 0.72), dpr = devicePixelRatio || 1;
-  const lg = legend([ratingLegend(D.mean), '<span><i class="ring"></i>текущие рекомендации</span>', '<span>тяни мышкой — вращать, колесо — масштаб</span>']);
-  let showRecs = true, showLabels = true;
-  lg.append(toggle('рекомендации', true, v => showRecs = v), toggle('подписи', true, v => showLabels = v));
+  const pts = D.points, w = W(), h = Math.round(w * 0.75), dpr = devicePixelRatio || 1, st = islandStyle();
+  let showRecs = true, byRating = false, ax = -0.35, ay = 0.6, zoom = 1, drag = null, hot = null, idle = true;
+  const lg = mapLegend(['<span>тяни мышкой — вращать, колесо — масштаб</span>']);
+  lg.append(toggle('рекомендации', true, v => showRecs = v), toggle('цвет по оценке', false, v => byRating = v));
   const c = document.createElement('canvas'); c.width = w * dpr; c.height = h * dpr; c.style.height = h + 'px'; c.style.cursor = 'grab'; root.appendChild(c);
   const g = c.getContext('2d'); g.scale(dpr, dpr);
-  let ax = -0.35, ay = 0.6, zoom = 1, drag = null, hot = null, idle = true;
-  const colors = pts.map(p => ratingColor(p.r, D.mean)), fg = css('--fg'), bg = css('--bg'), muted = css('--muted');
+  const fg = css('--fg'), bg = css('--bg');
   function project(v) {
     let [x, y, z] = [v[0] - 0.5, v[1] - 0.5, v[2] - 0.5];
     [x, z] = [x * Math.cos(ay) + z * Math.sin(ay), -x * Math.sin(ay) + z * Math.cos(ay)];
@@ -91,21 +128,26 @@ function cloud() {
     return [w / 2 + x * f * k, h / 2 + y * f * k, z, f];
   }
   function frame() {
-    if (idle && !drag) ay += 0.0025;
+    if (idle && !drag) ay += 0.002;
     g.clearRect(0, 0, w, h);
     const order = pts.map((p, i) => { const [sx, sy, z, f] = project(p.xyz); p.sx = sx; p.sy = sy; return [z, i, f]; }).sort((a, b) => b[0] - a[0]);
-    for (const [, i, f] of order) {
+    const focus = hot ? hot.m : null;
+    for (const [z, i, f] of order) {
       const p = pts[i];
       if (p.rec && !showRecs) continue;
-      const r = (p === hot ? 7 : 4.2) * f;
-      g.beginPath(); g.arc(p.sx, p.sy, r, 0, 7);
+      g.globalAlpha = (0.35 + 0.65 * Math.min(1, Math.max(0, 0.5 - z))) * (focus != null && p.m !== focus ? 0.25 : 1);  // near = solid, far = faint
+      g.beginPath(); g.arc(p.sx, p.sy, (st.radius(p) + (p === hot ? 2.5 : 0)) * f, 0, 7);
       if (p.rec) { g.strokeStyle = fg; g.lineWidth = 1.5; g.stroke(); }
-      else { g.fillStyle = colors[i]; g.fill(); g.strokeStyle = bg; g.lineWidth = 1; g.stroke(); }
+      else { g.fillStyle = st.color(p, byRating); g.fill(); }
     }
-    if (showLabels) {
-      g.font = '600 11px -apple-system, system-ui, sans-serif'; g.textAlign = 'center'; g.lineWidth = 4; g.strokeStyle = bg; g.fillStyle = fg;
-      for (const isl of D.islands) { const [x, y] = project(isl.xyz); g.strokeText(isl.label, x, y); g.fillText(isl.label, x, y); }
+    g.globalAlpha = 1;
+    g.font = '600 11px -apple-system, system-ui, sans-serif'; g.textAlign = 'center'; g.lineWidth = 4; g.strokeStyle = bg;
+    for (const isl of D.islands) {
+      const [x, y] = project(isl.xyz);
+      g.globalAlpha = focus != null && focus !== isl.m ? 0.3 : 1; g.fillStyle = st.hue[isl.m];
+      g.strokeText(isl.label, x, y); g.fillText(isl.label, x, y);
     }
+    g.globalAlpha = 1;
     requestAnimationFrame(frame);
   }
   c.addEventListener('mousedown', e => { drag = [e.clientX, e.clientY]; c.style.cursor = 'grabbing'; });
@@ -247,7 +289,7 @@ function time() {
     tip(e, sg && sg.html);
   });
   b.addEventListener('mouseleave', e => tip(e));
-  discovery(root, D.discovery);
+  discovery(root, D.discovery, D.fresh_inflated_until);
 }
 
 // one small single-series line chart (no legend: the title names it), hover = crosshair + value
@@ -272,13 +314,13 @@ function lineChart(parent, title, note, pts, fmt, w) {
   s.addEventListener('mouseleave', e => { cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); tip(e); });
 }
 
-function discovery(parent, rows) {
+function discovery(parent, rows, until) {
   if (!rows || !rows.length) return;
   const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:24px;flex-wrap:wrap'; parent.appendChild(row);
   const w = Math.max(320, Math.floor((W() - 24) / 2));
   lineChart(row, 'ширина', 'разных артистов на 500 прослушиваний месяца (не зависит от объёма прослушиваний)',
             rows.map(r => ({m: r.m, v: r.breadth, plays: r.plays})), v => Math.round(v), w);
-  lineChart(row, 'свежесть', 'доля прослушиваний у артистов, впервые услышанных за 90 дней (в 2025 завышена)',
+  lineChart(row, 'свежесть', `доля прослушиваний у артистов, впервые услышанных за 90 дней${until ? ` (до ${until} завышена: первый год истории)` : ''}`,
             rows.map(r => ({m: r.m, v: r.fresh, plays: r.plays})), v => Math.round(v * 100) + '%', w);
 }
 
@@ -329,4 +371,40 @@ function covers() {
   }
 }
 
-({map, '3d': cloud, graph, time, stats, covers})[root.dataset.view]();
+// ---- year in review ----
+function year() {
+  const ys = Object.keys(D).sort();
+  if (!ys.length) { root.textContent = 'нет данных — пересобери карту'; return; }
+  const want = new URLSearchParams(location.search).get('y'), y = ys.includes(want) ? want : ys[ys.length - 1], Y = D[y];
+  const nav = document.createElement('div'); nav.className = 'sub';
+  nav.innerHTML = ys.map(k => `<a href="/viz?v=year&y=${k}" class="${k === y ? 'on' : ''}">${k}</a>`).join(' · ') +
+    (Y.partial ? ' <span class="m">· год ещё идёт</span>' : '');
+  root.appendChild(nav);
+  const tiles = [[Y.plays, 'прослушиваний'], [Y.artists, 'артистов'], [Y.albums, 'альбомов'], [Y.n_new, 'новых артистов'],
+                 [Y.breadth ?? '—', 'ширина (на 500)'], [Y.fresh != null ? Math.round(Y.fresh * 100) + '%' : '—', 'свежесть']];
+  const t = document.createElement('div'); t.className = 'tiles';
+  t.innerHTML = tiles.map(([v, l]) => `<div><b>${esc(v)}</b><span class="m">${l}</span></div>`).join('');
+  root.appendChild(t);
+  const section = (title, note) => { const h = document.createElement('h2'); h.innerHTML = `${esc(title)}${note ? ` <span class="m">${esc(note)}</span>` : ''}`; root.appendChild(h); };
+  const coverRow = (items, line) => {
+    const d = document.createElement('div'); d.className = 'covers';
+    d.innerHTML = items.map((p, i) => p.c ? `<img loading="lazy" src="${esc(p.c)}" data-i="${i}" onerror="this.style.visibility='hidden'">`
+                                          : `<span class="no" data-i="${i}">${esc(p.t)}</span>`).join('');
+    d.addEventListener('mousemove', e => { const i = e.target.dataset.i; tip(e, i != null && `<b>${esc(items[i].t)}</b><span class="m">${esc(items[i].a)}</span><span class="m">${line(items[i])}</span>`); });
+    d.addEventListener('mouseleave', e => tip(e));
+    root.appendChild(d);
+  };
+  const list = items => { const tb = document.createElement('table'); tb.innerHTML = items.map(x => `<tr><td>${x[0]}</td><td class="m" style="text-align:right">${x[1]}</td></tr>`).join(''); root.appendChild(tb); };
+  section('главные альбомы', 'по прослушиваниям');
+  coverRow(Y.top_albums, p => `${p.n} прослушиваний${p.rated ? '' : ' · не оценён'}`);
+  if (Y.binge) { section('главный запой', 'больше всего прослушиваний за 7 дней'); coverRow([Y.binge], p => `${p.n} прослушиваний за неделю`);
+    const m = document.createElement('div'); m.className = 'm'; m.textContent = `${Y.binge.t} — ${Y.binge.a}: ${Y.binge.n} за неделю`; root.appendChild(m); }
+  section('главные артисты'); list(Y.top_artists.map(a => [esc(a.a), a.n]));
+  section('открытия года', 'впервые в скробблах, больше всего прослушиваний'); list(Y.new_artists.map(a => [esc(a.a), a.n]));
+  section('лучшие релизы года', 'вышли в этом году, по твоим оценкам');
+  list(Y.best_rated.length ? Y.best_rated.map(b => [`${esc(b.t)} — ${esc(b.a)}`, b.r]) : [['пока ничего не оценено', '']]);
+  section('много звучало, но не оценено', 'самое прослушиваемое без оценки на rym');
+  list(Y.unrated.map(a => [`${esc(a.t)} — ${esc(a.a)}`, a.n]));
+}
+
+({map, '3d': cloud, graph, time, stats, covers, year})[root.dataset.view]();

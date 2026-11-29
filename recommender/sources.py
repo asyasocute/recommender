@@ -12,6 +12,7 @@ from recommender.text import norm_title
 SCROBBLE_WEIGHT = 0.3
 HALF_LIFE_DAYS = 180
 BUSY_SHARE = 0.05         # top 5% of artists by decayed plays = "listening a lot right now"
+FAVORITE_BONUS = 1.5     # an all-time favourite counts as its rating + this (favourites ≠ highest rated: user, 2026-11-29)
 LOW_RATING_SHRINK = 1.0   # set to 0.5 to halve low ratings of busy artists (user: opinions change "по-разному"); pending eval
 COLLAB = re.compile(r"\s(&|x|×|feat\.?|ft\.?|with|vs\.?)\s|,|&", re.I)
 
@@ -31,7 +32,8 @@ class Seeds:
         self.name: dict[str, str] = {}
         self.query_names: dict[str, list[str]] = {}
         self.weight: dict[str, float] = defaultdict(float)
-        rows = db.execute("select artists, rating from ratings where rating is not null").fetchall()
+        rows = db.execute("select artists, title, rating from ratings where rating is not null").fetchall()
+        fav = favorites(db)
         mean = sum(r["rating"] for r in rows) / len(rows)
         self.mean = mean
         now = time.time()
@@ -44,13 +46,22 @@ class Seeds:
             self.recent[self._key(artist)] += p
         busy = sorted(self.recent.values())[int(len(self.recent) * (1 - BUSY_SHARE))] if self.recent else math.inf
         self.busy = {k for k, p in self.recent.items() if p >= busy}
+        matched = set()
         for r in rows:
-            for a in json.loads(r["artists"]):
+            artists = json.loads(r["artists"])
+            hit = favorite_key(fav, artists, r["title"])
+            matched.add(hit)
+            bonus = FAVORITE_BONUS if hit else 0.0
+            for a in artists:
                 key = self._key(a["latin"] or a["name"], a["name"])
                 if key in exclude_keys:
                     continue
-                self.weight[key] += self.rating_weight(r["rating"], key)
+                self.weight[key] += self.rating_weight(r["rating"], key) + bonus
                 self.query_names.setdefault(key, [n for n in (a["name"], a["latin"]) if n])
+        for k, (artist, _) in fav.items():  # a favourite i never rated on rym (justice) counts as a 5
+            if k not in matched and (key := self._key(artist)) not in exclude_keys:
+                self.weight[key] += 5.0 - mean + FAVORITE_BONUS
+                self.query_names.setdefault(key, [artist])
         for artist, p in plays.items():
             key = self._key(artist)
             if key in exclude_keys:
@@ -80,13 +91,29 @@ class Seeds:
         return sorted(items, key=lambda kv: -abs(kv[1]))[:n]
 
 
+def favorites(db) -> dict[str, tuple[str, str]]:
+    """«любимое»: album key → (artist, title)"""
+    return {r["key"]: (r["artist"], r["title"]) for r in db.execute("select key, artist, title from favorites")}
+
+
+def favorite_key(fav: dict, artists: list[dict], title: str) -> str | None:
+    """the favourites key this rated album matches (any artist spelling, title spelling variants), or None"""
+    t = norm_title(title or "")
+    for a in artists:
+        for n in (a["latin"], a["name"]):
+            if n and (k := f"{norm(n)}|{t}") in fav:
+                return k
+    return None
+
+
 def library(db, seeds: Seeds):
     """(artist_key, norm_title) → my rating / wishlist, plus tag queries for my albums.
     a collab is registered under every participant; the item object is shared, so dedupe by identity when iterating"""
-    out = {}
-    for r in db.execute("select artists, title, rating, wishlist from ratings"):
+    out, fav = {}, favorites(db)
+    for r in db.execute("select album_id, artists, title, rating, wishlist from ratings"):
         artists = json.loads(r["artists"])
-        item = {"rating": r["rating"], "wishlist": bool(r["wishlist"]), "title": r["title"],
+        item = {"rating": r["rating"], "wishlist": bool(r["wishlist"]), "title": r["title"], "album_id": r["album_id"],
+                "favorite": favorite_key(fav, artists, r["title"]) is not None,
                 "queries": [n for n in (artists[0]["latin"], artists[0]["name"]) if n]}
         for a in artists:
             key = seeds.alias.get(norm(a["latin"] or a["name"])) or norm(a["latin"] or a["name"])

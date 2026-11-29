@@ -288,7 +288,8 @@ def build_pool(db) -> list[dict]:
     X = dv.fit_transform([t for _, t in rated] + [p["tags"] for p in pool])
     X = normalize(TfidfTransformer().fit_transform(X))
     Xr, Xp = X[: len(rated)], X[len(rated):]
-    w = np.array([seeds.rating_weight(item["rating"], item["artist_key"]) for item, _ in rated])
+    w = np.array([seeds.rating_weight(item["rating"], item["artist_key"]) + sources.FAVORITE_BONUS * item.get("favorite", False)
+                  for item, _ in rated])
     pos = normalize(np.asarray(Xr.T @ np.clip(w, 0, None)).reshape(1, -1))
     neg = normalize(np.asarray(Xr.T @ np.clip(-w, 0, None)).reshape(1, -1))
     liked = Xr[w > 0]

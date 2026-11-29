@@ -12,7 +12,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from recommender import candidates, heard, rank, rym, sources, store, sync, text, viz
+from recommender import candidates, heard, new_releases, rank, rym, sources, store, sync, text, viz
 from recommender.clients import deezer
 from recommender.clients.lastfm import LastFM, cover as lastfm_cover
 from recommender.paths import PORT, PROFILE
@@ -178,10 +178,17 @@ def _rows(recs, mine, back, numbered=True):
     return "".join(out)
 
 
+SHOW = (("all", "всё", "рекомендации вместе с твоими списками"),
+        ("new", "только новое", "без альбомов из «хочу послушать» и вишлиста rym"),
+        ("lists", "из моих списков", "только «хочу послушать» и вишлист rym: что из них включить сейчас"))
+
+
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 30, seed: int | None = None,
-          show_heard: int = Query(0, alias="heard"), mode: str = "", group: int = 0, nowant: int = 0, onlywish: int = 0):
+          show_heard: int = Query(0, alias="heard"), group: int = 0, show: str = "all"):
     explore, niche, n = min(max(explore, 0), 1), min(max(niche, 0), 1), min(max(n, 1), 200)
+    show = show if show in {k for k, _, _ in SHOW} else "all"
+    nowant, onlywish = show == "new", show == "lists"
     if seed is None:  # the seed lives in the url so a page reload shows the same list
         return RedirectResponse(f"/?{urlencode(dict(request.query_params) | {'seed': random.randrange(10**6)})}", status_code=303)
     db = store.connect()
@@ -195,12 +202,12 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     hidden = skipped | (mine if nowant else set())
     pool = [p | ({"wishlist": True} if k in mine else {}) | ({"heard_state": None, "heard": 0} if k in unheard else {})
             for p in pool if (k := text.album_key(p["artist_key"], p["title"])) not in hidden]
-    if onlywish:  # what to play next out of my own lists (mine + rym wishlist)
-        pool = [p for p in pool if p["wishlist"]]
+    if onlywish or nowant:  # lists only (what to play next out of them) / nothing from them (mine is gone already, drop rym's)
+        pool = [p for p in pool if p["wishlist"] == onlywish]
     ranked = rank.rank(pool, explore, niche, len(pool), seed, hide_heard=not show_heard, min_tau=REROLL_TAU,
                        exempt_wishlist=not onlywish) if pool else []
     modes = sorted({(p.get("mode_affinity") or 0, p["mode"]) for p in pool if p.get("mode")}, reverse=True)
-    items = [r | {"rank": i} for i, r in enumerate((r for r in ranked if not mode or r.get("mode") == mode), 1)][:n]
+    items = [r | {"rank": i} for i, r in enumerate(ranked, 1)][:n]
     reroll = "/?" + urlencode({k: v for k, v in request.query_params.items() if k != "page"} | {"seed": random.randrange(10**6)})
     if group:
         # the same top-n as the plain list, just laid out by taste mode (modes i like most first)
@@ -215,7 +222,8 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with db:
         db.executemany("insert or ignore into seen values (?,?)", [(text.album_key(r["artist_key"], r["title"]), now) for r in items])
-    opts = "".join(f'<option value="{escape(m)}" {"selected" if m == mode else ""}>{escape(m)} ({aff:+.2f})</option>' for aff, m in modes)
+    seg = "".join(f'<label title="{t}"><input type="radio" name="show" value="{k}" {"checked" if k == show else ""}><span>{label}</span></label>'
+                  for k, label, t in SHOW)
     status = "обновляется… (страница обновится сама)" if state["busy"] else escape(state["log"])
     empty = "" if pool else "<p>пула кандидатов нет — нажми «обновить».</p>"
     return _page(db, "/", "рекомендации", f"""
@@ -224,15 +232,12 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     <span class="end">знакомое</span><input type="range" name="explore" min="0" max="1" step="0.05" value="{explore}"><span class="end">новое</span></label>
   <label class="slider" title="влево — известные альбомы (много слушателей); вправо — малоизвестные (мало слушателей на deezer)">
     <span class="end">популярное</span><input type="range" name="niche" min="0" max="1" step="0.05" value="{niche}"><span class="end">малоизвестное</span></label>
-  <label>сколько <input type="number" name="n" min="1" max="200" value="{n}" style="width:4em"></label>
-  <label>вкус <select name="mode"><option value="">все</option>{opts}</select></label>
-  <label><input type="checkbox" name="group" value="1" {"checked" if group else ""}> по группам</label>
-  <label><input type="checkbox" name="heard" value="1" {"checked" if show_heard else ""}> показывать уже слушанное</label>
-  <label><input type="checkbox" name="onlywish" value="1" {"checked" if onlywish else ""}> только из вишлиста</label>
-  <label><input type="checkbox" name="nowant" value="1" {"checked" if nowant else ""}> скрыть «хочу послушать»</label>
-  <input type="hidden" name="seed" value="{seed}">
+  <a class="btn" href="{escape(reroll)}" title="заново выбрать {n} из всех хорошо подходящих">перемешать</a>
+  <div class="seg">{seg}</div>
+  <label title="альбомы, дослушанные по скробблам, обычно скрыты"><input type="checkbox" name="heard" value="1" {"checked" if show_heard else ""}> дослушанное</label>
+  <label title="та же подборка, разложенная по группам вкуса"><input type="checkbox" name="group" value="1" {"checked" if group else ""}> по группам</label>
+  {f'<input type="hidden" name="n" value="{n}">' if n != 30 else ""}<input type="hidden" name="seed" value="{seed}">
 </form>
-<div class="bar"><a class="btn" href="{escape(reroll)}" title="заново выбрать {n} из всех хорошо подходящих">перемешать</a></div>
 {empty}{body}
 <div class="bar foot"><form method="post" action="/sync" class="inline"><button>обновить данные</button></form>
   <span class="hint">свежий экспорт rym из ~/Downloads + новые скробблы с last.fm → пересобрать кандидатов (несколько минут). {status}</span></div>
@@ -311,6 +316,7 @@ def _plain_row(r, note, action, label, back, relisten=False):
 
 
 TODO_SHOWN = 100
+TODO_FIT_SHARE = 0.25
 FORGOTTEN_DAYS = 180   # a 4+ album not scrobbled for this long (or never) counts as forgotten
 FORGOTTEN_SHOWN = 20
 
@@ -343,18 +349,15 @@ def _forgotten(db) -> list[tuple[dict, int | None]]:
 
 
 def _forgotten_rows(db) -> str:
-    fm = LastFM(db)
+    fm, fav = LastFM(db), sources.favorites(db)
     rows = []
     for item, uts in _forgotten(db):
-        info = fm.album_info(item["queries"][0], item["title"])
-        img = f'<img src="{escape(c)}" alt="">' if (c := lastfm_cover(info)) else ""
         when = f"последний раз {datetime.fromtimestamp(uts, timezone.utc):%Y-%m-%d}" if uts else "в скробблах нет"
-        rows.append(f'<tr><td class="n"></td><td>{img}</td><td><span class="t">{escape(item["title"])}</span> — {escape(item["queries"][0])}'
-                    f'<div class="m">твоя оценка {item["rating"]:g} · {when}{" · " + _links(info.get("url")) if info.get("url") else ""}</div></td><td></td></tr>')
+        rows.append(_rated_row(item, fm, f"твоя оценка {item['rating']:g} · {when}", "/wishlist?v=forgotten", _fav_key(item) in fav))
     return "".join(rows)
 
 
-WISH_VIEWS = (("mine", "мой список"), ("rym", "вишлист rym"), ("forgotten", "забытые любимые"), ("todo", "дослушать"))
+WISH_VIEWS = (("mine", "мой список"), ("new", "новинки"), ("rym", "вишлист rym"), ("forgotten", "забытые любимые"), ("todo", "дослушать"))
 
 
 @app.get("/wishlist", response_class=HTMLResponse)
@@ -379,7 +382,9 @@ def wishlist(v: str = "mine"):
         k = text.album_key(p["artist_key"], p["title"])
         if p.get("heard_state") in ("started", "repeat") and k not in skipped and not rated(k):
             started.setdefault(k, p)
-    todo = [p for p in started.values() if p["keep"]]  # only the ones the model thinks fit me
+    # only the ones the model thinks fit me well: top TODO_FIT_SHARE of the whole pool by fit (the fit floor alone let 400+ in)
+    cutoff = sorted(p["fit"] for p in scored)[int(len(scored) * (1 - TODO_FIT_SHARE))] if scored else 0
+    todo = [p for p in started.values() if p["fit"] >= cutoff]
     counts = {"mine": len(mine), "rym": len(rym), "todo": len(todo)}
     sub = " · ".join(f'<a href="/wishlist?v={k}" class="{"on" if k == v else ""}">{label}'
                      f'{f" <span class=m>{counts[k]}</span>" if counts.get(k) else ""}</a>' for k, label in WISH_VIEWS)
@@ -390,6 +395,11 @@ def wishlist(v: str = "mine"):
 <input type="search" id="find" class="find" placeholder="найти альбом или артиста, чтобы добавить" autocomplete="off">
 <table id="found"></table>
 <table>{"".join(rows) or '<tr><td class="m">пусто — жми «хочу послушать» в рекомендациях</td></tr>'}</table>"""
+    elif v == "new":
+        status, rows = _new_rows(db, mine_keys, back)
+        body = f"""<div class="m">альбомы и ep за {new_releases.WINDOW_DAYS} дней от твоих {new_releases.N_ARTISTS} главных артистов (по оценкам и прослушиваниям),
+ из дискографий deezer; уже оценённое и скрытое не показано. релизов только на soundcloud здесь нет. {status}</div>
+<table>{rows or '<tr><td class="m">пусто</td></tr>'}</table>"""
     elif v == "rym":
         rym_n = db.execute("select count(*) from ratings where wishlist = 1 and rating is null").fetchone()[0]
         body = f"""<div class="m">{len(rym)} из {rym_n} из последнего экспорта, меняется на самом rym; сверху то, что лучше подходит по вкусу</div>
@@ -398,7 +408,7 @@ def wishlist(v: str = "mine"):
         body = f"""<div class="m">оценены на 4+, но не звучали полгода или вообще не попадали в скробблы; каждый день другие {FORGOTTEN_SHOWN}</div>
 <table>{_forgotten_rows(db)}</table>"""
     else:
-        body = f"""<div class="m">начато (меньше {int(heard.FINISHED * 100)}% треков по скробблам) и альбом подходит тебе по модели; сверху то, что подходит лучше.
+        body = f"""<div class="m">начато (меньше {int(heard.FINISHED * 100)}% треков по скробблам) и альбом в верхней {int(TODO_FIT_SHARE * 100)}% всех кандидатов по совпадению со вкусом; сверху то, что подходит лучше.
  ещё {len(started) - len(todo)} начатых не подходят — не показаны</div>
 <table>{_rows(todo[:TODO_SHOWN], mine_keys, back, numbered=False)}</table>"""
     return _page(db, "/wishlist", "хочу послушать", f'<div class="sub">{sub}</div>{body}')
@@ -459,21 +469,22 @@ def hidden():
 <table>{"".join(rows) or '<tr><td class="m">пусто</td></tr>'}</table>""")
 
 
-VIEWS = (("map", "карта вкуса"), ("3d", "3d"), ("graph", "артисты"), ("time", "слушание"), ("stats", "оценки"), ("covers", "обложки"))
-VIEW_DATA = {"map": "taste", "3d": "taste", "covers": "taste", "graph": "graph", "time": "time", "stats": "stats"}
+VIEWS = (("map", "карта вкуса"), ("3d", "3d"), ("graph", "артисты"), ("time", "слушание"), ("stats", "оценки"), ("covers", "обложки"),
+         ("year", "итоги года"))
+VIEW_DATA = {"map": "taste", "3d": "taste", "covers": "taste", "graph": "graph", "time": "time", "stats": "stats", "year": "years"}
 
 
 @app.get("/viz", response_class=HTMLResponse)
 def viz_page(v: str = "map"):
     db = store.connect()
     v = v if v in VIEW_DATA else "map"
-    sub = " · ".join(f'<a href="/viz?v={k}" class="{"on" if k == v else ""}">{label}</a>' for k, label in VIEWS)
+    sub = " · ".join(f'<a href="/viz?v={k}" class="{"on" if k == v else ""}">{label}</a>' for k, label in VIEWS) + ' · <a href="/favorites">любимое</a>'
     built = viz.load(db)
     if not built:
         body = '<div class="m">ещё не собрано: «обновить данные» на рекомендациях или <code>uv run python -m recommender.viz</code></div>'
     else:
         at, data = built
-        payload = json.dumps(data[VIEW_DATA[v]], ensure_ascii=False).replace("</", "<\\/")
+        payload = json.dumps(data.get(VIEW_DATA[v], {}), ensure_ascii=False).replace("</", "<\\/")  # older builds lack «years»
         body = (f'<div class="viz" id="viz" data-view="{v}"></div><div class="tip" id="tip"></div>'
                 f'<script type="application/json" id="viz-data">{payload}</script>'
                 f'<div class="fresh">собрано {at[:16].replace("T", " ")} utc</div><script src="/static/viz.js"></script>')
@@ -497,6 +508,78 @@ async def same_origin_posts(request: Request, call_next):
     return await call_next(request)
 
 
+@app.post("/fav")
+def fav(key: str, artist: str, title: str, back: str = "/favorites"):
+    db = store.connect()
+    with db:
+        db.execute("insert or ignore into favorites values (?,?,?,?)", (key, artist, title, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    return RedirectResponse(_safe_back(back), status_code=303)
+
+
+@app.post("/unfav")
+def unfav(key: str, back: str = "/favorites"):
+    db = store.connect()
+    with db:
+        db.execute("delete from favorites where key = ?", (key,))
+    return RedirectResponse(_safe_back(back), status_code=303)
+
+
+def _fav_key(item) -> str:
+    """favourites are keyed by the rym artist name, like sources.favorite_key matches them"""
+    return f"{sources.norm(item['queries'][0])}|{text.norm_title(item['title'])}"
+
+
+def _fav_btn(item, on: bool, back: str) -> str:
+    qs = escape(urlencode({"key": _fav_key(item), "artist": item["queries"][0], "title": item["title"], "back": back}))
+    return (f'<form class="inline" method="post" action="/unfav?{qs}" data-fav="?{qs}"><button class="small">✓ любимое</button></form>' if on else
+            f'<form class="inline" method="post" action="/fav?{qs}"><button class="small">в любимое</button></form>')
+
+
+def _rated_row(item, fm, note, back, fav_on) -> str:
+    info = fm.album_info(item["queries"][0], item["title"])
+    img = f'<img src="{escape(c)}" alt="">' if (c := lastfm_cover(info)) else ""
+    links = f' · {_links(info.get("url"))}' if info.get("url") else ""
+    return (f'<tr><td class="n"></td><td>{img}</td><td><span class="t">{escape(item["title"])}</span> — {escape(item["queries"][0])}'
+            f'<div class="m">{note}{links}</div></td><td class="act">{_fav_btn(item, fav_on, back)}</td></tr>')
+
+
+@app.get("/favorites", response_class=HTMLResponse)
+def favorites_page():
+    db = store.connect()
+    seeds = sources.Seeds(db)
+    fav, fm = sources.favorites(db), LastFM(db)
+    items = {_fav_key(i): i for i in sources.unique(sources.library(db, seeds)) if i["rating"] is not None and i["title"]}
+    rows = []
+    for k, (artist, title) in fav.items():
+        if k in items:
+            rows.append(_rated_row(items[k], fm, f"твоя оценка {items[k]['rating']:g}", "/favorites", True))
+        else:  # a favourite that isn't rated on rym (yet)
+            rows.append(_rated_row({"queries": [artist], "title": title}, fm, "не оценено на rym — считается пятёркой", "/favorites", True))
+    sub = " · ".join(f'<a href="/viz?v={k}">{label}</a>' for k, label in VIEWS) + ' · <a href="/favorites" class="on">любимое</a>'
+    return _page(db, "/viz", "любимое", f"""<div class="sub">{sub}</div>
+<div class="m">альбомы на все времена: в модели весят как оценка на {sources.FAVORITE_BONUS:g} выше настоящей (неоценённые — как пятёрка + {sources.FAVORITE_BONUS:g}).
+ добавить — поиск по оценённому ниже или «в любимое» в «забытых любимых».</div>
+<input type="search" id="find" class="find" data-src="/find_rated" placeholder="найти оценённый альбом" autocomplete="off">
+<table id="found"></table>
+<h2>любимое <span class="m">{len(rows)}</span></h2>
+<table>{"".join(rows) or '<tr><td class="m">пусто</td></tr>'}</table>""")
+
+
+@app.get("/find_rated", response_class=HTMLResponse)
+def find_rated(q: str = ""):
+    """search box on «любимое»: my rated albums"""
+    words = q.casefold().split()
+    if len(q.strip()) < 2:
+        return ""
+    db = store.connect()
+    fav, fm = sources.favorites(db), LastFM(db)
+    items = [i for i in sources.unique(sources.library(db, sources.Seeds(db))) if i["rating"] is not None and i["title"]
+             and all(w in f"{i['queries'][0]} {i['title']}".casefold() for w in words)]
+    rows = [_rated_row(i, fm, f"твоя оценка {i['rating']:g}", "/favorites", _fav_key(i) in fav)
+            for i in sorted(items, key=lambda i: -i["rating"])[:10]]
+    return "".join(rows) or '<tr><td class="m">ничего не найдено</td></tr>'
+
+
 @app.post("/want")
 def want(key: str, artist: str, title: str, cover: str = "", url: str = "", back: str = "/"):
     db = store.connect()
@@ -504,6 +587,47 @@ def want(key: str, artist: str, title: str, cover: str = "", url: str = "", back
         db.execute("insert or ignore into my_wishlist values (?,?,?,?,?,?)",
                    (key, artist, title, cover or None, url or None, datetime.now(timezone.utc).isoformat(timespec="seconds")))
     return RedirectResponse(_safe_back(back), status_code=303)
+
+
+def _outside_row(r, note, in_list, back, skip=False):
+    """an album that isn't (necessarily) in the pool: search hits, new releases. «хочу послушать» carries cover and url"""
+    qs = escape(urlencode({"key": r["key"], "artist": r["artist"], "title": r["title"], "cover": r["cover"] or "", "url": r["url"], "back": back}))
+    btn = ('<span class="m">✓ в списке</span>' if in_list else
+           f'<form class="inline" method="post" action="/want?{qs}" data-want="?{qs}"><button class="small">хочу послушать</button></form>')
+    if skip:
+        btn += f'<form class="inline" method="post" action="/skip?{qs}"><button class="small">не хочу</button></form>'
+    img = f'<img src="{escape(r["cover"])}" alt="">' if r["cover"] else ""
+    return (f'<tr><td class="n"></td><td>{img}</td><td><div><span class="t">{escape(r["title"])}</span> — {escape(r["artist"])}</div>'
+            f'<div class="m">{note}</div></td><td class="act">{btn}</td></tr>')
+
+
+NEW_RELEASES_STALE_H = 12
+new_lock = threading.Lock()
+
+
+def _new_releases_job():
+    try:
+        db = store.connect()
+        new_releases.save(db, new_releases.build(db))
+    except Exception:
+        traceback.print_exc()
+    finally:
+        new_lock.release()
+
+
+def _new_rows(db, mine, back) -> tuple[str, str]:
+    """(status line, rows). starts a background check when the last one is older than NEW_RELEASES_STALE_H"""
+    built = new_releases.load(db)
+    stale = not built or (datetime.now(timezone.utc) - datetime.fromisoformat(built[0])).total_seconds() > NEW_RELEASES_STALE_H * 3600
+    if stale and new_lock.acquire(blocking=False):
+        threading.Thread(target=_new_releases_job, daemon=True).start()
+    checking = " · проверяю сейчас, обнови страницу через минуту" if new_lock.locked() else ""
+    if not built:
+        return f"ещё не проверялось{checking}", ""
+    skipped = _skipped(db)
+    rows = [_outside_row(r, f'{r["date"]} · {r["type"]} · {_links(r["url"])}', r["key"] in mine, back, skip=True)
+            for r in built[1] if r["key"] not in skipped]
+    return f"проверено {built[0][:16].replace('T', ' ')} utc{checking}", "".join(rows)
 
 
 @app.get("/find", response_class=HTMLResponse)
@@ -534,13 +658,7 @@ def find(q: str = ""):
             continue
         keys.add(k)
         r = {"key": k, "artist": al["artist"]["name"], "title": al["title"], "cover": al.get("cover_medium"), "url": al["link"]}
-        state_ = "✓ в списке" if k in mine else ""
-        qs = escape(urlencode({"key": k, "artist": r["artist"], "title": r["title"], "cover": r["cover"] or "", "url": r["url"], "back": "/wishlist"}))
-        btn = (f'<span class="m">{state_}</span>' if state_ else
-               f'<form class="inline" method="post" action="/want?{qs}" data-want="?{qs}"><button class="small">хочу послушать</button></form>')
-        img = f'<img src="{escape(r["cover"])}" alt="">' if r["cover"] else ""
-        more.append(f'<tr><td class="n"></td><td>{img}</td><td><div><span class="t">{escape(r["title"])}</span> — {escape(r["artist"])}</div>'
-                    f'<div class="m">{escape(al.get("record_type", ""))} · {_links(r["url"])} · нет в кандидатах</div></td><td class="act">{btn}</td></tr>')
+        more.append(_outside_row(r, f'{escape(al.get("record_type", ""))} · {_links(r["url"])} · нет в кандидатах', k in mine, "/wishlist"))
     out = _rows(hits, mine, "/wishlist", numbered=False) + "".join(more)
     return out or '<tr><td class="m">ничего не найдено</td></tr>'
 
@@ -625,6 +743,7 @@ def _sync_job():
         sync.import_scrobbles(db, online=True)
         candidates.save_pool(db, candidates.build_pool(db))
         viz.save(db, viz.build(db))
+        new_releases.save(db, new_releases.build(db))
         state["log"] = "обновлено"
     except BaseException as e:  # SystemExit from sync carries a user-facing message
         state["log"] = f"ошибка: {e}"

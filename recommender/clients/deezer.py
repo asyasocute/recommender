@@ -21,9 +21,11 @@ class Deezer:
         self.http = httpx.Client(timeout=30, headers={"User-Agent": "rym-personal-recommender/0.1"})
         self._last = 0.0
 
-    def get(self, path: str, **params) -> dict:
+    def get(self, path: str, max_age: float | None = None, **params) -> dict:
+        """max_age (days) overrides MAX_AGE_DAYS for this call (new releases want yesterday's discography, not last month's)"""
         key = "deezer:" + path + "?" + "&".join(f"{k}={params[k]}" for k in sorted(params))
-        max_age = next((d for prefix, d in MAX_AGE_DAYS.items() if path.startswith(prefix)), None)
+        if max_age is None:
+            max_age = next((d for prefix, d in MAX_AGE_DAYS.items() if path.startswith(prefix)), None)
         if (hit := store.cached(self.db, "api_cache", key, max_age)) is not None:
             return hit
         data = None
@@ -63,8 +65,8 @@ class Deezer:
     def related(self, artist_id: int) -> list[dict]:
         return self.get(f"/artist/{artist_id}/related", limit=50).get("data", [])
 
-    def albums(self, artist_id: int) -> list[dict]:
-        return self.get(f"/artist/{artist_id}/albums", limit=100).get("data", [])
+    def albums(self, artist_id: int, max_age: float | None = None) -> list[dict]:
+        return self.get(f"/artist/{artist_id}/albums", max_age=max_age, limit=100).get("data", [])
 
 
 def rank_weight(rank: int) -> float:

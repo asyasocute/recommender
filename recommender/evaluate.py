@@ -82,6 +82,8 @@ def holdout_pools(db, folds=FOLDS, seed=0):
             with tmp:
                 tmp.executemany("delete from ratings where album_id = ?", [(r["album_id"],) for r in held])
                 tmp.executemany("delete from scrobbles where uts = ? and artist = ? and track = ?", gone)
+                # a hidden album must not stay «любимое» either (it would count as an unrated favourite and lift its artist)
+                tmp.executemany("delete from favorites where key = ?", [(f"{a}|{t}",) for a, t in keys])
             pool = candidates.build_pool(tmp)
             with db:
                 for t in ("lastfm_cache", "api_cache"):

@@ -70,3 +70,13 @@ input.find { width:100%; box-sizing:border-box; font:inherit; padding:6px 8px; m
 .covers img, .covers span.no { width:58px; height:58px; border-radius:2px; }
 .covers span.no { display:flex; align-items:center; justify-content:center; text-align:center; font-size:9px; overflow:hidden; color:var(--muted); border:1px solid var(--line); box-sizing:border-box; }
 .viz table td { padding:4px 6px; }
+.tiles { display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:8px; margin:8px 0 4px; }
+.tiles div { border:1px solid var(--line); border-radius:3px; padding:8px 10px; }
+.tiles b { display:block; font-size:22px; font-weight:600; }
+.seg { display:inline-flex; border:1px solid var(--line); border-radius:3px; overflow:hidden; }
+.seg label { gap:0; }
+.seg input { position:absolute; opacity:0; pointer-events:none; }
+.seg span { padding:4px 10px; cursor:pointer; color:var(--muted); }
+.seg label + label span { border-left:1px solid var(--line); }
+.seg input:checked + span { color:var(--fg); background:var(--hover); font-weight:600; }
+.seg input:focus-visible + span { outline:2px solid var(--muted); outline-offset:-2px; }

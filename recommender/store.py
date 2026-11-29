@@ -84,6 +84,15 @@ create table if not exists my_rated (
     title text not null,
     added_at text not null
 );
+-- «любимое»: all-time favourites, weigh more than their rating (key artist|norm_title of the rym artist name)
+create table if not exists favorites (
+    key text primary key,
+    artist text not null,
+    title text not null,
+    added_at text not null
+);
+-- latest «новинки» check (recommender/new_releases.py), one row
+create table if not exists new_releases (built_at text, data json);
 -- (artist key, norm title) of albums rated under a native-script title, found by the last pool rebuild
 create table if not exists rated_alias (artist_key text, title text, primary key (artist_key, title));
 -- "not heard": overrides scrobble-based heard detection (scrobbles were wrong)

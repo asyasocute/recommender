@@ -1,14 +1,17 @@
 """every page renders and every button round-trips (hide → shows up in its tab → undo)"""
 import re
+from html import unescape
 from urllib.parse import unquote_plus
 import pytest
 from fastapi.testclient import TestClient
 
 from recommender import store, viz
+import recommender.web.app as web
 from recommender.web.app import app
 
 @pytest.fixture()
-def client(db_copy):
+def client(db_copy, monkeypatch):
+    monkeypatch.setattr(web, "NEW_RELEASES_STALE_H", float("inf"))  # «новинки» never starts a network check in tests
     return TestClient(app)
 
 
@@ -21,11 +24,11 @@ def first_action(html, path):
 
 
 def test_pages_render(client):
-    for url in ("/?seed=1", "/?seed=1&group=1", "/?seed=1&heard=1&nowant=1", "/wishlist", "/rate", "/hidden",
+    for url in ("/?seed=1", "/?seed=1&group=1", "/?seed=1&heard=1&show=new", "/wishlist", "/rate", "/hidden",
                 "/static/style.css", "/static/app.js", "/static/viz.js"):
         assert client.get(url).status_code == 200, url
     assert client.get("/", follow_redirects=False).status_code == 303  # pins a seed in the url
-    for v in ("mine", "rym", "forgotten", "todo", "bogus"):
+    for v in ("mine", "new", "rym", "forgotten", "todo", "bogus"):
         assert "забытые любимые" in client.get(f"/wishlist?v={v}").text, v
 
 
@@ -57,7 +60,7 @@ def test_search_box(client, monkeypatch):
         {"artist": {"name": "Some Artist"}, "title": "Some Album", "cover_medium": None, "link": "https://www.deezer.com/album/1", "record_type": "album"}]})
     page = client.get("/?n=1&explore=0&seed=1").text
     title = titles(page)[0]
-    html = client.get("/find", params={"q": title}).text
+    html = client.get("/find", params={"q": unescape(title)}).text  # titles() returns the escaped html text
     assert title in html and "Some Album" in html  # a pool hit and a deezer-only hit
     client.post(first_action(html.split("Some Album")[1], "/want"))
     assert store.connect().execute("select count(*) from my_wishlist where title = 'Some Album'").fetchone()[0] == 1
@@ -71,8 +74,10 @@ def test_foreign_site_cannot_post(client):
 
 
 def test_only_wishlist(client):
-    page = client.get("/?seed=1&onlywish=1&n=30").text
+    page = client.get("/?seed=1&show=lists&n=30").text
     assert page.count('class="tag">в моём списке') + page.count('class="tag">в вишлисте rym') == len(titles(page)) > 0
+    page = client.get("/?seed=1&show=new&n=30").text
+    assert 'class="tag">в моём списке' not in page and 'class="tag">в вишлисте rym' not in page and titles(page)
 
 
 def test_viz_views(client, db_copy):
@@ -100,3 +105,18 @@ def test_rated_elsewhere(client):
     key = re.search(r"key=([^&]+)", action).group(1)
     assert db.execute("select 1 from my_rated where key = ?", (unquote_plus(key),)).fetchone()
     assert f"action=\"/rated?{action.split('?', 1)[1]}" not in client.get("/rate").text.replace("&amp;", "&"), title
+
+
+def test_favorites(client):
+    """«в любимое» from search → on the list and weighted in the seeds; «✓ любимое» removes it"""
+    from recommender import sources
+    hits = client.get("/find_rated?q=the").text
+    action = first_action(hits, "/fav")
+    client.post(action)
+    db = store.connect()
+    key = unquote_plus(re.search(r"key=([^&]+)", action).group(1))
+    assert key in sources.favorites(db)
+    title = unquote_plus(re.search(r"title=([^&]+)", action).group(1))
+    assert title in client.get("/favorites").text
+    client.post(action.replace("/fav?", "/unfav?", 1))
+    assert key not in sources.favorites(store.connect())
