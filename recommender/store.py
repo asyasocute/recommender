@@ -65,6 +65,12 @@ create table if not exists my_heard (
     title text not null,
     added_at text not null
 );
+-- rym's own «Sonemic Recommends», pasted by hand on the site (latest paste replaces the previous one)
+create table if not exists rym_recs (
+    key text primary key,   -- artist_key|norm_title of the resolved album
+    data json not null,     -- parsed row (avg, ratings, genres, year, type) + resolved artist/title/cover/url
+    added_at text not null
+);
 -- albums the recs page showed, first time only (feedback metric: what share of shown albums got «хочу» / «не хочу» / «слушала»)
 drop table if exists shown;  -- old per-render log, replaced by seen
 create table if not exists seen (

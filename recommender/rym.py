@@ -64,3 +64,101 @@ def parse_release(html: str) -> dict:
     }
 
 
+
+
+# ---- «Sonemic Recommends» page text, copied by hand from rym (no requests to rym) ----
+REC_TYPES = {"Album", "EP", "Mixtape", "DJ Mix", "Single", "Compilation", "Live Album", "Bootleg", "Video"}
+COVER_SUFFIX = ", Cover art"
+BRACKETED = re.compile(r"^(.*?)\s*\[(.+)\]$")  # "Валентин Стрыкало [Valentin Strykalo]" → native, latin
+
+
+def _variants(name: str) -> list[str]:
+    m = BRACKETED.match(name.strip())
+    return [v for v in (m.group(2), m.group(1)) if v] if m else [name.strip()]
+
+
+def parse_recs_text(text: str) -> list[dict]:
+    """albums from the «Sonemic Recommends» block of a pasted rym recommendations page (the «Sonemic Challenge»
+    block and everything after it is skipped). each: title, artist, name variants to search with, year, type,
+    genres, rym average, number of ratings"""
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    start = next((i for i, l in enumerate(lines) if l == "Sonemic Recommends"), 0)
+    end = next((i for i, l in enumerate(lines) if i > start and l in ("Sonemic Challenge", "Playlists")), len(lines))
+    out = []
+    for i in range(start + 2, end - 4):
+        if not (re.fullmatch(r"\d{4}", lines[i]) and lines[i + 1] in REC_TYPES):
+            continue
+        try:
+            avg, n = float(lines[i + 3]), int(lines[i + 4].replace(",", ""))
+        except ValueError:
+            continue
+        cover = next((lines[j] for j in (i - 2, i - 3) if lines[j].endswith(COVER_SUFFIX)), None)
+        if lines[i - 2].endswith(COVER_SUFFIX) or lines[i - 2] == "Image blocked in settings":
+            title, artist = lines[i - 1], None  # no artist line (various artists)
+        else:
+            title, artist = lines[i - 2], lines[i - 1]
+        artists, titles = [artist] if artist else [], [title]
+        if cover:
+            c = cover[: -len(COVER_SUFFIX)]
+            if " - " in c:
+                a, t = c.split(" - ", 1)
+                artists = _variants(a) + artists
+                titles = _variants(t) + titles
+        if not artists or artists[0] == "Various Artists":
+            continue
+        out.append({"title": titles[0], "artist": artists[0], "artists": list(dict.fromkeys(artists)), "titles": list(dict.fromkeys(titles)),
+                    "year": lines[i], "type": lines[i + 1], "genres": re.sub(r"(?<=[a-z)])(?=[A-Z])", ", ", lines[i + 2]),
+                    "avg": avg, "ratings": n})
+    return out
+
+
+_sample = """Sonemic Recommends
+Avg
+Ratings
+Reviews
+Cure - Wish, Cover art
+Wish
+Cure
+1992
+Album
+Alternative Rock
+3.80
+17,946
+173
+Валентин Стрыкало [Valentin Strykalo] - Развлечение [Razvlechenie], Cover art
+Razvlechenie Развлечение
+Valentin Strykalo Валентин Стрыкало
+2016
+Album
+Indie Rock
+3.84
+2,381
+29
+dohyo songs
+Caseykrause2
+2021
+Album
+Indietronica
+3.70
+103
+Various Artists - Sonny Boy, Cover art
+Sonny Boy
+2021
+Album
+Indie RockTelevision Music
+4.13
+901
+2
+Sonemic Challenge
+Dead Kennedys - Plastic Surgery Disasters, Cover art
+Plastic Surgery Disasters
+Dead Kennedys
+1982
+Album
+Hardcore Punk
+4.00
+14,806
+157"""
+_recs = parse_recs_text(_sample)
+assert [(r["artist"], r["title"]) for r in _recs] == [("Cure", "Wish"), ("Valentin Strykalo", "Razvlechenie"), ("Caseykrause2", "dohyo songs")], _recs
+assert _recs[1]["artists"][:2] == ["Valentin Strykalo", "Валентин Стрыкало"] and _recs[0]["ratings"] == 17946 and _recs[0]["avg"] == 3.8

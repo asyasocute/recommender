@@ -67,3 +67,20 @@ def test_hand_add(client):
 def test_foreign_site_cannot_post(client):
     assert client.post("/skip?key=x&artist=a&title=t", headers={"origin": "https://evil.example"}).status_code == 403
     assert client.post("/skip?key=x&artist=a&title=t&back=/%5Cevil.example", follow_redirects=False).headers["location"] == "/"
+
+
+def test_rym_recs_paste(client, monkeypatch):
+    import time
+    from recommender import rym
+    from recommender.web import app as web
+    monkeypatch.setattr(candidates, "resolve_rym_rec", lambda dz, fm, seeds, rec: (f"test|{rec['title'].lower()}", rec | {"cover": None, "url": None}))
+    monkeypatch.setattr(candidates, "build_pool", lambda db: candidates.load_pool(db) or [])
+    client.post("/rymrecs", content=urlencode({"text": rym._sample}), headers=POST_FORM)
+    for _ in range(50):
+        if not web.state["busy"]:
+            break
+        time.sleep(0.1)
+    rows = store.connect().execute("select key from rym_recs order by key").fetchall()
+    assert [r[0] for r in rows] == ["test|dohyo songs", "test|razvlechenie", "test|wish"]
+    client.post("/rymrecs", content=urlencode({"text": "nothing useful"}), headers=POST_FORM)
+    assert "не нашла альбомов" in web.state["log"]

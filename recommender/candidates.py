@@ -157,6 +157,7 @@ def build_pool(db) -> list[dict]:
 
     # rym wishlist albums deezer doesn't have: still in the pool (wishlist stays in recs), cover/tags from last.fm
     in_pool = {album_key(p["artist_key"], p["title"]) for p in pool}
+    rym_info: dict[str, dict] = {}
     # artist aliases differ between rym and deezer (Lazygod = Cartier God): a wishlist title already in the pool counts too
     wish_titles = {norm_title(p["title"]) for p in pool if p["wishlist"]}
     for item in unique(lib):
@@ -173,6 +174,14 @@ def build_pool(db) -> list[dict]:
         if r["key"] not in in_pool:
             extra(r["key"].split("|", 1)[0], r["artist"], r["title"], wishlist=True, cover=r["cover"], url=r["url"])
 
+    # rym's own recommendations (pasted on the site): candidates too, labelled with rym's average
+    rated_keys = {album_key(k, t) for (k, t), item in lib.items() if item["rating"] is not None}
+    for r in db.execute("select key, data from rym_recs"):
+        d = json.loads(r["data"])
+        if r["key"] not in in_pool and r["key"] not in rated_keys:
+            extra(r["key"].split("|", 1)[0], d["artist"], d["title"], wishlist=False, cover=d.get("cover"), url=d.get("url"), via="rym")
+        rym_info[r["key"]] = {k: d[k] for k in ("avg", "ratings", "genres")}
+
     # albums i started but that aren't candidates yet: add them so the model can say whether they're worth finishing
     heard_list = build_heard(db)
     for h in heard_list:
@@ -180,6 +189,10 @@ def build_pool(db) -> list[dict]:
             extra(h["key"].split("|", 1)[0], h["artist"], h["title"], wishlist=False, info=fm.album_info(h["artist"], h["title"]),
                   via="you", stature_=stature(fm, [h["artist"]]).get(norm_title(h["title"])))
     save_heard(db, heard_list)  # «оценить» / «дослушать» read it; built once per rebuild
+
+    for p in pool:
+        if info := rym_info.get(album_key(p["artist_key"], p["title"])):
+            p["rym"] = info
 
     _attach_heard(db, seeds, pool, dz, fm)
 
@@ -248,6 +261,20 @@ def resolve_album(dz: Deezer, fm: LastFM, artist: str, title: str) -> dict:
         return {"artist": info.get("artist") or artist, "title": info.get("name") or title, "cover": lastfm_cover(info),
                 "url": info.get("url"), "found": "last.fm"}
     return {"artist": artist, "title": title, "cover": None, "url": None, "found": None}
+
+
+def resolve_rym_rec(dz: Deezer, fm: LastFM, seeds: sources.Seeds, rec: dict) -> tuple[str, dict]:
+    """(album key, row to store) for one parsed rym recommendation"""
+    found = None
+    for a in rec["artists"]:
+        for t in rec["titles"]:
+            if (found := resolve_album(dz, fm, a, t))["found"]:
+                break
+        if found and found["found"]:
+            break
+    found = found if found and found["found"] else {"artist": rec["artist"], "title": rec["title"], "cover": None, "url": None}
+    k = sources.norm(found["artist"])
+    return album_key(seeds.alias.get(k, k), found["title"]), rec | {k2: found[k2] for k2 in ("artist", "title", "cover", "url")}
 
 
 def save_pool(db, pool):

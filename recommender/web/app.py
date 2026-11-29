@@ -1,4 +1,5 @@
 """local web ui. uv run python -m recommender.web → http://127.0.0.1:8000 (css/js in static/)"""
+import json
 import random
 import threading
 import traceback
@@ -26,7 +27,7 @@ SOURCE_LABELS = {"lastfm_similar": "похожие на last.fm", "deezer_simila
 # sampling noise floor: big enough that «перемешать» draws a fresh n from the whole good part of the ranking
 # (the top ~100 are close in score), small enough that weak fits stay rare. explore adds more on top.
 REROLL_TAU = 0.10
-VIA_LABELS = {"you": "твой артист (по оценкам и прослушиваниям)", "wishlist": "артист из вишлиста"}
+VIA_LABELS = {"you": "твой артист (по оценкам и прослушиваниям)", "wishlist": "артист из вишлиста", "rym": "рекомендации rym"}
 
 
 TABS = (("/", "рекомендации"), ("/wishlist", "хочу послушать"), ("/rate", "оценить"), ("/hidden", "скрыто"))
@@ -87,10 +88,13 @@ def _why(r):
     if r["known_artist"]:
         rated = ", ".join(f"{escape(t)} {x:g}" for t, x in r.get("artist_ratings") or [])
         lines.append(f"<b>твой артист.</b> {'твои оценки: ' + rated if rated else 'по прослушиваниям, альбомов не оценено'}")
-    else:
+    elif r["via"] and r["via"][0][0] not in VIA_LABELS:
         lines.append("<b>похож на твоих:</b> " + ", ".join(f"{escape(str(n))} ({w:.2f})" for n, w in r["via"]))
         if r.get("sources"):
             lines.append("<b>нашли через:</b> " + ", ".join(SOURCE_LABELS.get(x, x) for x in r["sources"]))
+    if rym := r.get("rym"):
+        n = f"{rym['ratings']:,}".replace(",", " ")
+        lines.append(f"<b>rym советует:</b> средняя {rym['avg']:.2f} из {n} оценок · {escape(rym['genres'])}")
     if r.get("similar_liked"):
         lines.append(f"<b>по тегам близко к:</b> {_pairs(r['similar_liked'])}")
     if r.get("similar_disliked"):
@@ -127,6 +131,8 @@ def _rows(recs, mine, back):
         wish = ('<span class="tag">в моём списке</span>' if key in mine else
                 '<span class="tag">в вишлисте rym</span>' if r["wishlist"] else "")
         known = '<span class="tag">знакомый артист</span>' if r["known_artist"] else ""
+        if rym := r.get("rym"):
+            known += f'<span class="tag">rym советует · {rym["avg"]:.2f}</span>'
         heard = _heard_tag(r)
         via = ", ".join(VIA_LABELS.get(v[0], escape(str(v[0]))) for v in r["via"])
         img = f'<img src="{escape(r["cover"])}" alt="">' if r.get("cover") else ""
@@ -208,6 +214,13 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
 {empty}{body}
 <div class="bar foot"><form method="post" action="/sync" class="inline"><button>обновить данные</button></form>
   <span class="hint">свежий экспорт rym из ~/Downloads + новые скробблы с last.fm → пересобрать кандидатов (несколько минут). {status}</span></div>
+<details class="rymrecs"><summary>вставить рекомендации rym</summary>
+  <form method="post" action="/rymrecs" class="add">
+    <textarea name="text" rows="4" placeholder="открой на rym свои рекомендации (Sonemic Recommends), выдели всю страницу, скопируй и вставь сюда"></textarea>
+    <button>загрузить</button>
+  </form>
+  <div class="hint">сейчас загружено: {db.execute("select count(*) from rym_recs").fetchone()[0]}. блок «Sonemic Challenge» не берётся. после загрузки кандидаты пересоберутся сами (пара минут).</div>
+</details>
 <div class="fresh">{_freshness(db)}</div>
 <div class="fresh">{_feedback(db)}</div>""")
 
@@ -502,6 +515,39 @@ def _sync_job():
     finally:
         state["busy"] = False
         sync_lock.release()
+
+
+def _rymrecs_job(recs: list[dict]):
+    try:
+        db = store.connect()
+        dz, fm, seeds = deezer.Deezer(db), lastfm.LastFM(db), sources.Seeds(db)
+        rows = dict(candidates.resolve_rym_rec(dz, fm, seeds, r) for r in recs)
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with db:
+            db.execute("delete from rym_recs")  # the latest paste replaces the previous one
+            db.executemany("insert into rym_recs values (?,?,?)", [(k, json.dumps(v, ensure_ascii=False), now) for k, v in rows.items()])
+        candidates.save_pool(db, candidates.build_pool(db))
+        state["log"] = f"рекомендации rym загружены: {len(rows)}"
+    except BaseException as e:
+        state["log"] = f"ошибка: {e}"
+        traceback.print_exc()
+    finally:
+        state["busy"] = False
+        sync_lock.release()
+
+
+@app.post("/rymrecs")
+async def rymrecs(request: Request):
+    """pasted text of the rym recommendations page → resolve on deezer + rebuild the pool in the background"""
+    from urllib.parse import parse_qs
+    from recommender import rym
+    recs = rym.parse_recs_text(parse_qs((await request.body()).decode()).get("text", [""])[0])
+    if not recs:
+        state["log"] = "не нашла альбомов в тексте — нужно скопировать страницу рекомендаций rym целиком"
+    elif sync_lock.acquire(blocking=False):
+        state["busy"], state["log"] = True, f"загружаю {len(recs)} рекомендаций rym…"
+        threading.Thread(target=_rymrecs_job, args=(recs,), daemon=True).start()
+    return RedirectResponse("/", status_code=303)
 
 
 @app.post("/sync")
