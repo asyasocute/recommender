@@ -247,6 +247,39 @@ function time() {
     tip(e, sg && sg.html);
   });
   b.addEventListener('mouseleave', e => tip(e));
+  discovery(root, D.discovery);
+}
+
+// one small single-series line chart (no legend: the title names it), hover = crosshair + value
+function lineChart(parent, title, note, pts, fmt, w) {
+  const box = document.createElement('div'); box.style.flex = '1 1 360px'; box.style.minWidth = '0';
+  box.innerHTML = `<h2>${esc(title)}</h2><div class="m">${esc(note)}</div>`; parent.appendChild(box);
+  const h = 170, padL = 34, padB = 20, s = svg(w, h + padB); box.appendChild(s);
+  const max = Math.max(...pts.map(p => p.v)) * 1.1, x = i => padL + i * (w - padL - 8) / Math.max(1, pts.length - 1), y = v => h - v / max * (h - 8);
+  for (const f of [0, 0.5, 1]) {
+    const v = max * f, t = el('text', {x: padL - 4, y: y(v) + 4, 'text-anchor': 'end', class: 'muted'}, s); t.textContent = fmt(v);
+    el('line', {x1: padL, x2: w, y1: y(v), y2: y(v), stroke: css('--line')}, s);
+  }
+  el('path', {d: pts.map((p, i) => `${i ? 'L' : 'M'}${x(i)},${y(p.v)}`).join(''), fill: 'none', stroke: css('--s1'), 'stroke-width': 2, 'stroke-linejoin': 'round'}, s);
+  pts.forEach((p, i) => { if (i % Math.ceil(pts.length / 6) === 0) { const t = el('text', {x: x(i), y: h + 15, 'text-anchor': 'middle', class: 'muted'}, s); t.textContent = p.m.slice(2).replace('-', '.'); } });
+  const cross = el('line', {y1: 0, y2: h, stroke: css('--muted'), visibility: 'hidden'}, s), dot = el('circle', {r: 4, fill: css('--s1'), stroke: css('--bg'), 'stroke-width': 2, visibility: 'hidden'}, s);
+  s.addEventListener('mousemove', e => {
+    const r = s.getBoundingClientRect(), mx = (e.clientX - r.left) * w / r.width;
+    const i = Math.max(0, Math.min(pts.length - 1, Math.round((mx - padL) / ((w - padL - 8) / Math.max(1, pts.length - 1)))));
+    for (const [n, v] of [[cross, {x1: x(i), x2: x(i)}], [dot, {cx: x(i), cy: y(pts[i].v)}]]) { for (const k in v) n.setAttribute(k, v[k]); n.setAttribute('visibility', 'visible'); }
+    tip(e, `<b>${pts[i].m}</b><span class="m">${fmt(pts[i].v)} · ${pts[i].plays} прослушиваний</span>`);
+  });
+  s.addEventListener('mouseleave', e => { cross.setAttribute('visibility', 'hidden'); dot.setAttribute('visibility', 'hidden'); tip(e); });
+}
+
+function discovery(parent, rows) {
+  if (!rows || !rows.length) return;
+  const row = document.createElement('div'); row.style.cssText = 'display:flex;gap:24px;flex-wrap:wrap'; parent.appendChild(row);
+  const w = Math.max(320, Math.floor((W() - 24) / 2));
+  lineChart(row, 'ширина', 'разных артистов на 500 прослушиваний месяца (не зависит от объёма прослушиваний)',
+            rows.map(r => ({m: r.m, v: r.breadth, plays: r.plays})), v => Math.round(v), w);
+  lineChart(row, 'свежесть', 'доля прослушиваний у артистов, впервые услышанных за 90 дней (в 2025 завышена)',
+            rows.map(r => ({m: r.m, v: r.fresh, plays: r.plays})), v => Math.round(v * 100) + '%', w);
 }
 
 // ---- rating stats ----

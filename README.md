@@ -12,10 +12,10 @@ design decisions, experiments and every eval run are logged in [NOTES.md](NOTES.
 - **recommendations** with two sliders: «знакомое ↔ новое» (artists you know vs new ones) and «популярное ↔ малоизвестное» (big vs obscure).
   «перемешать» draws a fresh set from the good part of the ranking. you can also filter by taste group, group the list, or limit it to your wishlist.
   hovering an album shows **why** it's there: which of your artists it came through, your most similar rated albums, its tags.
-- **wishlist**: your own list (search box to add albums) plus the rym wishlist, both sorted by how well they fit. «дослушать» lists albums you started that the model thinks are worth finishing.
+- **wishlist**: your own list (search box to add albums), the rym wishlist (both sorted by how well they fit), «забытые любимые» (albums rated 4+ not played for half a year) and «дослушать» (albums you started that the model thinks are worth finishing).
 - **to rate**: albums you marked as heard or finished according to scrobbles, but haven't rated on rym yet. ratings only happen on rym.
 - **map**: a 2d and a rotating 3d taste map (t-sne over album tags, colored by your rating, current recs as rings), an artist graph,
-  listening over time (scrobble calendar + genres per month), rating stats and a cover wall.
+  listening over time (scrobble calendar, genres per month, listening breadth and how much of it is newly discovered artists), rating stats and a cover wall.
 - buttons on every album: хочу послушать / прослушано / не хочу / не слушано / переслушать / уже оценено. none of them is a taste signal; only ratings train the model.
 - albums that aren't on streaming (soundcloud-only mixtapes) are covered through last.fm.
 

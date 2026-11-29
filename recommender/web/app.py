@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from recommender import candidates, heard, rank, rym, sources, store, sync, text, viz
 from recommender.clients import deezer
+from recommender.clients.lastfm import LastFM, cover as lastfm_cover
 from recommender.paths import PORT, PROFILE
 
 app = FastAPI()
@@ -37,7 +38,7 @@ TABS = (("/", "рекомендации"), ("/wishlist", "хочу послуш�
 def _counts(db) -> dict[str, int]:
     rated = _rated(db)
     return {
-        "/wishlist": db.execute("select count(*) from my_wishlist").fetchone()[0]
+        "/wishlist": sum(not rated(r[0]) for r in db.execute("select key from my_wishlist"))  # same as «мой список»
                      + db.execute("select count(*) from ratings where wishlist = 1 and rating is null").fetchone()[0],
         "/rate": sum(not rated(r[0]) for r in db.execute("select key from my_heard")),
         "/hidden": db.execute("select count(*) from my_skip").fetchone()[0],
@@ -310,26 +311,68 @@ def _plain_row(r, note, action, label, back, relisten=False):
 
 
 TODO_SHOWN = 100
+FORGOTTEN_DAYS = 180   # a 4+ album not scrobbled for this long (or never) counts as forgotten
+FORGOTTEN_SHOWN = 20
+
+
+def _forgotten(db) -> list[tuple[dict, int | None]]:
+    """albums rated 4+ with no scrobble in FORGOTTEN_DAYS: (item, last play uts or None). a different FORGOTTEN_SHOWN
+    each day (seeded by the date), shown best-rated first"""
+    seeds = sources.Seeds(db)
+    lib = sources.library(db, seeds)
+    last, last_title = {}, {}
+    for r in db.execute("select artist, album, max(uts) as uts from scrobbles where album is not null group by artist, album"):
+        k, t = seeds.alias.get(sources.norm(r["artist"]), sources.norm(r["artist"])), text.norm_title(r["album"])
+        last[(k, t)] = max(last.get((k, t), 0), r["uts"])
+        last_title[t] = max(last_title.get(t, 0), r["uts"])
+    # native-script titles rated on rym (무너지기) are scrobbled under their latin alias (crumbling), found by the rebuild
+    aliases = {}
+    for r in db.execute("select artist_key, title from rated_alias"):
+        aliases.setdefault(r["artist_key"], []).append(r["title"])
+    by_item = {}  # a collab sits in lib under each artist: its last play is the latest over all of them
+    for key, item in lib.items():
+        if item["rating"] is not None and item["rating"] >= 4 and item["title"]:
+            # a long title counts under any artist name, as in the rated check (капуста хаус: rym and last.fm credit different acts)
+            plays = (by_item.get(id(item), (item, None))[1], last.get(key), last_title.get(key[1]) if len(key[1]) >= 8 else None,
+                     *(last.get((key[0], a)) for a in aliases.get(key[0], []) if candidates.NON_LATIN.search(item["title"])))
+            by_item[id(item)] = (item, max(filter(None, plays), default=None))
+    cutoff = datetime.now(timezone.utc).timestamp() - FORGOTTEN_DAYS * 86400
+    pool = [(item, uts) for item, uts in by_item.values() if not uts or uts < cutoff]
+    picked = random.Random(datetime.now().date().isoformat()).sample(pool, min(FORGOTTEN_SHOWN, len(pool)))
+    return sorted(picked, key=lambda x: -x[0]["rating"])
+
+
+def _forgotten_rows(db) -> str:
+    fm = LastFM(db)
+    rows = []
+    for item, uts in _forgotten(db):
+        info = fm.album_info(item["queries"][0], item["title"])
+        img = f'<img src="{escape(c)}" alt="">' if (c := lastfm_cover(info)) else ""
+        when = f"последний раз {datetime.fromtimestamp(uts, timezone.utc):%Y-%m-%d}" if uts else "в скробблах нет"
+        rows.append(f'<tr><td class="n"></td><td>{img}</td><td><span class="t">{escape(item["title"])}</span> — {escape(item["queries"][0])}'
+                    f'<div class="m">твоя оценка {item["rating"]:g} · {when}{" · " + _links(info.get("url")) if info.get("url") else ""}</div></td><td></td></tr>')
+    return "".join(rows)
+
+
+WISH_VIEWS = (("mine", "мой список"), ("rym", "вишлист rym"), ("forgotten", "забытые любимые"), ("todo", "дослушать"))
 
 
 @app.get("/wishlist", response_class=HTMLResponse)
-def wishlist():
+def wishlist(v: str = "mine"):
     db = store.connect()
+    v = v if v in dict(WISH_VIEWS) else "mine"
+    back = f"/wishlist?v={v}"
     scored, by_key = _pool_index(db)
     rated, skipped = _rated(db), _skipped(db)
     # best fit first; albums the pool doesn't have (yet) at the end, newest first. rated ones drop out (rows stay in the table)
     mine = sorted((r for r in db.execute("select * from my_wishlist order by added_at desc") if not rated(r["key"])),
                   key=lambda r: -by_key[r["key"]]["score"] if r["key"] in by_key else 9)
     mine_keys = {r["key"] for r in mine}
-    hidden = _skipped(db)
-    rows = [_rows([by_key[r["key"]]], mine_keys, "/wishlist", numbered=False) if r["key"] in by_key else
-            _plain_row(r, f"добавлено {r['added_at'][:10]}", "/unwant", "убрать", "/wishlist") for r in mine]
-    rym_n = db.execute("select count(*) from ratings where wishlist = 1 and rating is null").fetchone()[0]
     # best fit first; a collab can sit in the pool under each artist → one row per album key
     rym = {}
     for p in sorted((p for p in scored if p["wishlist"]), key=lambda p: -p["score"]):
         k = text.album_key(p["artist_key"], p["title"])
-        if k not in mine_keys and k not in hidden:
+        if k not in mine_keys and k not in skipped:
             rym.setdefault(k, p)
     started = {}
     for p in sorted(scored, key=lambda p: -p["score"]):
@@ -337,27 +380,37 @@ def wishlist():
         if p.get("heard_state") in ("started", "repeat") and k not in skipped and not rated(k):
             started.setdefault(k, p)
     todo = [p for p in started.values() if p["keep"]]  # only the ones the model thinks fit me
-    todo_rows = _rows(todo[:TODO_SHOWN], mine_keys, "/wishlist", numbered=False)
-    return _page(db, "/wishlist", "хочу послушать", f"""
-
-<h2>мой список ({len(mine)})</h2><div class="m">сверху то, что лучше подходит по вкусу; выбрать, что слушать сейчас, — галочка «только из вишлиста» в рекомендациях</div>
+    counts = {"mine": len(mine), "rym": len(rym), "todo": len(todo)}
+    sub = " · ".join(f'<a href="/wishlist?v={k}" class="{"on" if k == v else ""}">{label}'
+                     f'{f" <span class=m>{counts[k]}</span>" if counts.get(k) else ""}</a>' for k, label in WISH_VIEWS)
+    if v == "mine":
+        rows = [_rows([by_key[r["key"]]], mine_keys, back, numbered=False) if r["key"] in by_key else
+                _plain_row(r, f"добавлено {r['added_at'][:10]}", "/unwant", "убрать", back) for r in mine]
+        body = f"""<div class="m">сверху то, что лучше подходит по вкусу; выбрать, что слушать сейчас, — галочка «только из вишлиста» в рекомендациях</div>
 <input type="search" id="find" class="find" placeholder="найти альбом или артиста, чтобы добавить" autocomplete="off">
 <table id="found"></table>
-<table>{"".join(rows) or '<tr><td class="m">пусто — жми «хочу послушать» в рекомендациях</td></tr>'}</table>
-<h2>вишлист на rym ({len(rym)} из {rym_n})</h2><div class="m">из последнего экспорта, меняется на самом rym; сверху то, что лучше подходит по вкусу</div>
-<table>{_rows(list(rym.values()), mine_keys, "/wishlist", numbered=False)}</table>
-<h2>дослушать ({len(todo)})</h2><div class="m">начато (меньше {int(heard.FINISHED * 100)}% треков по скробблам) и альбом подходит тебе по модели; сверху то, что подходит лучше.
+<table>{"".join(rows) or '<tr><td class="m">пусто — жми «хочу послушать» в рекомендациях</td></tr>'}</table>"""
+    elif v == "rym":
+        rym_n = db.execute("select count(*) from ratings where wishlist = 1 and rating is null").fetchone()[0]
+        body = f"""<div class="m">{len(rym)} из {rym_n} из последнего экспорта, меняется на самом rym; сверху то, что лучше подходит по вкусу</div>
+<table>{_rows(list(rym.values()), mine_keys, back, numbered=False)}</table>"""
+    elif v == "forgotten":
+        body = f"""<div class="m">оценены на 4+, но не звучали полгода или вообще не попадали в скробблы; каждый день другие {FORGOTTEN_SHOWN}</div>
+<table>{_forgotten_rows(db)}</table>"""
+    else:
+        body = f"""<div class="m">начато (меньше {int(heard.FINISHED * 100)}% треков по скробблам) и альбом подходит тебе по модели; сверху то, что подходит лучше.
  ещё {len(started) - len(todo)} начатых не подходят — не показаны</div>
-<table>{todo_rows}</table>""")
+<table>{_rows(todo[:TODO_SHOWN], mine_keys, back, numbered=False)}</table>"""
+    return _page(db, "/wishlist", "хочу послушать", f'<div class="sub">{sub}</div>{body}')
 
 
-def _heard_row(h, cover=None, remove=False, confirm=False):
+def _heard_row(h, cover=None, confirm=False):
     frac = f"{h['tracks']}/{h['total']}" if h["total"] else str(h["tracks"])
     rep = f" · «{escape(h['top'][0])}» {h['top'][1]}×" if h["top"][1] >= heard.REPEAT_PLAYS else ""
     img = f'<img src="{escape(cover)}" alt="">' if cover else ""
     return (f'<tr><td class="n"></td><td>{img}</td><td><span class="t">{escape(h["title"])}</span> — {escape(h["artist"])}'
             f'<div class="m">{frac} тр.{rep} · последний раз {datetime.fromtimestamp(h["last"], timezone.utc):%Y-%m-%d}'
-            f'{" · " + _links(h.get("url")) if h.get("url") else ""}</div></td>{_remove_btn(h) if remove else _confirm_btns(h) if confirm else ""}</tr>')
+            f'{" · " + _links(h.get("url")) if h.get("url") else ""}</div></td>{_confirm_btns(h) if confirm else ""}</tr>')
 
 
 def _confirm_btns(h):
@@ -366,11 +419,6 @@ def _confirm_btns(h):
             f'<form class="inline" method="post" action="/relisten?{qs}"><button class="small">переслушать</button></form>'
             f'<form class="inline" method="post" action="/notheard?{qs}"><button class="small">не слушано</button></form>'
             f'<form class="inline" method="post" action="/rated?{qs}"><button class="small">уже оценено</button></form></td>')
-
-
-def _remove_btn(h):
-    qs = urlencode({"key": h["key"], "artist": h["artist"], "title": h["title"], "back": "/wishlist"})
-    return f'<td class="act"><form class="inline" method="post" action="/skip?{escape(qs)}"><button class="small">убрать</button></form></td>'
 
 
 @app.get("/rate", response_class=HTMLResponse)

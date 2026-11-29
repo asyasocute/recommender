@@ -4,6 +4,7 @@ rating stats, cover wall. built once per rebuild (slow: t-sne, last.fm covers), 
 uv run python -m recommender.viz
 """
 import json
+import math
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
@@ -116,7 +117,44 @@ def listening(db, fm) -> dict:
         t = main_tag.get(artist)
         months[datetime.fromtimestamp(uts, timezone.utc).strftime("%Y-%m")][t if t in top else "другое"] += 1
     return {"days": dict(sorted(days.items())), "tags": top + ["другое"],
-            "months": [{"m": m, **c} for m, c in sorted(months.items())]}
+            "months": [{"m": m, **c} for m, c in sorted(months.items())], "discovery": discovery(rows)}
+
+
+BREADTH_SAMPLE = 500
+FRESH_DAYS = 90
+
+
+def _rarefied(counts: list[int], n: int) -> float:
+    """expected distinct artists in a random sample of n plays (rarefaction): breadth that doesn't grow with volume"""
+    N = sum(counts)
+    lc = lambda a, b: math.lgamma(a + 1) - math.lgamma(b + 1) - math.lgamma(a - b + 1)
+    return sum(1 - (math.exp(lc(N - c, n) - lc(N, n)) if N - c >= n else 0.0) for c in counts)
+
+
+def discovery(rows) -> list[dict]:
+    """per month: breadth (artists per BREADTH_SAMPLE plays) and share of plays by artists first heard in the last
+    FRESH_DAYS. months inside the first FRESH_DAYS of the history are left out (everything looks fresh there)"""
+    first, per = {}, defaultdict(Counter)
+    fresh = Counter()
+    rows = sorted((r[0], r[1]) for r in rows)  # (uts, artist), oldest first
+    start = rows[0][0] if rows else 0
+    for uts, artist in rows:
+        first.setdefault(artist, uts)
+        m = datetime.fromtimestamp(uts, timezone.utc).strftime("%Y-%m")
+        per[m][artist] += 1
+        fresh[m] += uts - first[artist] <= FRESH_DAYS * 86400
+    out = []
+    for m in sorted(per):
+        if datetime.strptime(m, "%Y-%m").replace(tzinfo=timezone.utc).timestamp() < start + FRESH_DAYS * 86400:
+            continue
+        total = sum(per[m].values())
+        if total >= BREADTH_SAMPLE:
+            out.append({"m": m, "breadth": round(_rarefied(list(per[m].values()), BREADTH_SAMPLE), 1),
+                        "fresh": round(fresh[m] / total, 3), "plays": total})
+    return out
+
+
+assert abs(_rarefied([1] * 10, 5) - 5) < 1e-9 and abs(_rarefied([10], 5) - 1) < 1e-9
 
 
 def stats(db, taste_data) -> dict:

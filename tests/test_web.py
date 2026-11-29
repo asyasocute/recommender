@@ -25,6 +25,8 @@ def test_pages_render(client):
                 "/static/style.css", "/static/app.js", "/static/viz.js"):
         assert client.get(url).status_code == 200, url
     assert client.get("/", follow_redirects=False).status_code == 303  # pins a seed in the url
+    for v in ("mine", "rym", "forgotten", "todo", "bogus"):
+        assert "забытые любимые" in client.get(f"/wishlist?v={v}").text, v
 
 
 def test_skip_and_unskip(client):
