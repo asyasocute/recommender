@@ -43,5 +43,3 @@ td.info { position:relative; }
 tr:hover .why { display:block; }
 label.slider { gap:6px; }
 label.slider .end { color:var(--muted); font-size:12px; }
-details.rymrecs { margin-top:16px; }
-details.rymrecs summary { cursor:pointer; color:var(--muted); font-size:13px; }

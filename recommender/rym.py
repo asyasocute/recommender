@@ -162,3 +162,30 @@ Hardcore Punk
 _recs = parse_recs_text(_sample)
 assert [(r["artist"], r["title"]) for r in _recs] == [("Cure", "Wish"), ("Valentin Strykalo", "Razvlechenie"), ("Caseykrause2", "dohyo songs")], _recs
 assert _recs[1]["artists"][:2] == ["Valentin Strykalo", "Валентин Стрыкало"] and _recs[0]["ratings"] == 17946 and _recs[0]["avg"] == 3.8
+
+
+def parse_recs_html(html: str, section: str = "main") -> list[dict]:
+    """same rows as parse_recs_text, from the saved recommendations page. section: main = «Sonemic Recommends»,
+    non_affinity = «Sonemic Challenge»"""
+    s = BeautifulSoup(html, "html.parser")
+    out = []
+    for li in s.select(f"#page_recommendations_list_{section} li.component_discography_item"):
+        rel, art = li.select_one("a.component_discography_item_link.release"), li.select_one("a.artist")
+        if not rel or not art:
+            continue  # various artists
+        def names(a):
+            orig = a.select_one(".ui_name_locale_original")
+            latin = a.select_one(".ui_name_locale_language")
+            got = [x.get_text(" ", strip=True).strip("[]") for x in (latin, orig) if x]
+            return got or [a.get_text(" ", strip=True)]
+        det = [x.get_text(strip=True) for x in li.select(".component_discography_item_details > span") if x.get_text(strip=True)]
+        avg = li.select_one(".component_discography_item_details_average")
+        n = li.select_one(".component_discography_item_details_ratings .full")
+        artists, titles = names(art), names(rel)
+        out.append({"title": titles[0], "artist": artists[0], "artists": artists, "titles": titles,
+                    "year": det[0] if det else "", "type": det[1] if len(det) > 1 else "",
+                    "genres": ", ".join(g.get_text(strip=True) for g in li.select(".component_discography_item_genres .comma_separated")),
+                    "avg": float(avg.get_text(strip=True)) if avg else None,
+                    "ratings": int(n.get_text(strip=True).replace(",", "")) if n else None,
+                    "url": rel["href"]})
+    return out

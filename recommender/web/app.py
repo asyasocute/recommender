@@ -1,5 +1,4 @@
 """local web ui. uv run python -m recommender.web → http://127.0.0.1:8000 (css/js in static/)"""
-import json
 import random
 import threading
 import traceback
@@ -23,7 +22,7 @@ sync_lock = threading.Lock()  # check-then-set on a dict flag races when two POS
 
 
 SOURCE_LABELS = {"lastfm_similar": "похожие на last.fm", "deezer_similar": "похожие на deezer",
-                 "scrobble_collabs": "фиты/продюсеры в твоих скробблах", "listenbrainz_similar": "слушают вместе (listenbrainz)"}
+                 "scrobble_collabs": "фиты/продюсеры в твоих скробблах", "listenbrainz_similar": "слушают вместе (listenbrainz)", "rym_recs": "рекомендации rym"}
 # sampling noise floor: big enough that «перемешать» draws a fresh n from the whole good part of the ranking
 # (the top ~100 are close in score), small enough that weak fits stay rare. explore adds more on top.
 REROLL_TAU = 0.10
@@ -214,33 +213,28 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
 {empty}{body}
 <div class="bar foot"><form method="post" action="/sync" class="inline"><button>обновить данные</button></form>
   <span class="hint">свежий экспорт rym из ~/Downloads + новые скробблы с last.fm → пересобрать кандидатов (несколько минут). {status}</span></div>
-<details class="rymrecs"><summary>вставить рекомендации rym</summary>
-  <form method="post" action="/rymrecs" class="add">
-    <textarea name="text" rows="4" placeholder="открой на rym свои рекомендации (Sonemic Recommends), выдели всю страницу, скопируй и вставь сюда"></textarea>
-    <button>загрузить</button>
-  </form>
-  <div class="hint">сейчас загружено: {db.execute("select count(*) from rym_recs").fetchone()[0]}. блок «Sonemic Challenge» не берётся. после загрузки кандидаты пересоберутся сами (пара минут).</div>
-</details>
 <div class="fresh">{_freshness(db)}</div>
 <div class="fresh">{_feedback(db)}</div>""")
 
 
 def _feedback(db, days=30) -> str:
-    """of the albums the recs page showed in the last `days`, how many i then marked. the honest quality number:
-    the offline eval only measures re-finding albums i already found myself"""
-    row = db.execute(f"""
-        with s as (select key from seen where datetime(first_shown_at) >= datetime('now', '-{days} days'))
-        select count(*),
-               sum(key in (select key from my_wishlist)), sum(key in (select key from my_heard)), sum(key in (select key from my_skip))
-        from s""").fetchone()
-    n, want, heard, skip = (x or 0 for x in row)
-    if not n:
-        return ""
-    pct = lambda x: f"{100 * x / n:.0f}%"
-    marked = want + heard + skip
-    hit = f" · из отмеченных «не хочу» {100 * skip / marked:.0f}%" if marked else ""
-    return (f"за {days} дней показано {n} альбомов: хочу {want} ({pct(want)}), слушала {heard} ({pct(heard)}), "
-            f"не хочу {skip} ({pct(skip)}){hit}")
+    """of the albums the recs page showed in the last `days`, how many i then marked — split into albums rym itself
+    recommends and the rest. the honest quality number: the offline eval only re-finds albums i already found myself"""
+    lines = []
+    for label, cond in (("наши", "key not in (select key from rym_recs)"), ("от rym", "key in (select key from rym_recs)")):
+        row = db.execute(f"""
+            with s as (select key from seen where datetime(first_shown_at) >= datetime('now', '-{days} days') and {cond})
+            select count(*),
+                   sum(key in (select key from my_wishlist)), sum(key in (select key from my_heard)), sum(key in (select key from my_skip))
+            from s""").fetchone()
+        n, want, heard, skip = (x or 0 for x in row)
+        if not n:
+            continue
+        pct = lambda x: f"{100 * x / n:.0f}%"
+        marked = want + heard + skip
+        hit = f" · из отмеченных «не хочу» {100 * skip / marked:.0f}%" if marked else ""
+        lines.append(f"{label}: показано {n}, хочу {want} ({pct(want)}), слушала {heard} ({pct(heard)}), не хочу {skip} ({pct(skip)}){hit}")
+    return f"за {days} дней — " + " · ".join(lines) if lines else ""
 
 
 def _freshness(db) -> str:
@@ -515,39 +509,6 @@ def _sync_job():
     finally:
         state["busy"] = False
         sync_lock.release()
-
-
-def _rymrecs_job(recs: list[dict]):
-    try:
-        db = store.connect()
-        dz, fm, seeds = deezer.Deezer(db), lastfm.LastFM(db), sources.Seeds(db)
-        rows = dict(candidates.resolve_rym_rec(dz, fm, seeds, r) for r in recs)
-        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        with db:
-            db.execute("delete from rym_recs")  # the latest paste replaces the previous one
-            db.executemany("insert into rym_recs values (?,?,?)", [(k, json.dumps(v, ensure_ascii=False), now) for k, v in rows.items()])
-        candidates.save_pool(db, candidates.build_pool(db))
-        state["log"] = f"рекомендации rym загружены: {len(rows)}"
-    except BaseException as e:
-        state["log"] = f"ошибка: {e}"
-        traceback.print_exc()
-    finally:
-        state["busy"] = False
-        sync_lock.release()
-
-
-@app.post("/rymrecs")
-async def rymrecs(request: Request):
-    """pasted text of the rym recommendations page → resolve on deezer + rebuild the pool in the background"""
-    from urllib.parse import parse_qs
-    from recommender import rym
-    recs = rym.parse_recs_text(parse_qs((await request.body()).decode()).get("text", [""])[0])
-    if not recs:
-        state["log"] = "не нашла альбомов в тексте — нужно скопировать страницу рекомендаций rym целиком"
-    elif sync_lock.acquire(blocking=False):
-        state["busy"], state["log"] = True, f"загружаю {len(recs)} рекомендаций rym…"
-        threading.Thread(target=_rymrecs_job, args=(recs,), daemon=True).start()
-    return RedirectResponse("/", status_code=303)
 
 
 @app.post("/sync")

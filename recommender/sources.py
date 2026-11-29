@@ -188,6 +188,20 @@ assert track_credits("Oklou", "take me by the hand (feat. Bladee)", _st) == (["O
 assert track_credits("Yung Lean", "Hurt (feat. Ecco2k) [prod. Gud & Whitearmor]", _st) == (["Yung Lean", "Ecco2k"], ["Gud", "Whitearmor"])
 
 
+def rym_recs(db, seeds: Seeds) -> dict:
+    """artists of rym's own «Sonemic Recommends» list (collaborative filtering over rym users, which we can't do);
+    rym's order is its ranking → weight 1/log2(position + 2). empty until the page has been imported"""
+    out: dict[str, dict] = {}
+    rows = db.execute("select data from rym_recs order by rowid").fetchall()
+    for pos, r in enumerate(rows):
+        d = json.loads(r["data"])
+        w = 1 / math.log2(pos + 2)
+        c = out.setdefault(norm(d["artist"]), {"name": d["artist"], "score": 0.0, "via": []})
+        c["score"] += w
+        c["via"].append(("rym", round(w, 3)))
+    return out
+
+
 def fuse(*fns, k=60, weights=None):
     """(weighted) reciprocal rank fusion of candidate sources; returns a source with the same contract"""
     weights = weights or [1.0] * len(fns)

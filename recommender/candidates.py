@@ -44,10 +44,12 @@ N_MODES = 12
 
 # artist-level eval 2026-11-29: adding scrobble_collabs at 0.7 → recall@50/100/200 0.35/0.42/0.47 → 0.38/0.44/0.51, @25 same
 # + listenbrainz lb-radio at 1.0 → 0.339/0.432/0.508/0.542. genius graph at 0.35 hurts @25 (mainstream producers) → not in yet
-CANDIDATE_SOURCES = (sources.lastfm_similar, deezer_similar, sources.scrobble_collabs, listenbrainz_similar)
+# rym_recs: rym's own recommendations (imported by hand, see rym_import.py); can't be eval'd fairly (rym saw every
+# rating, so held-out ones leak) → judged by the feedback metric on the site, «от rym» vs «наши»
+CANDIDATE_SOURCES = (sources.lastfm_similar, deezer_similar, sources.scrobble_collabs, listenbrainz_similar, sources.rym_recs)
 
 
-SOURCE_WEIGHTS = (1.0, 1.0, 0.7, 1.0)
+SOURCE_WEIGHTS = (1.0, 1.0, 0.7, 1.0, 1.0)
 
 
 def album_tags(fm: LastFM, artist_names: list[str], title: str) -> dict[str, float]:
