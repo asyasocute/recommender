@@ -192,9 +192,11 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     empty = "" if pool else "<p>пула кандидатов нет — нажми «обновить».</p>"
     return _page(db, "/", "рекомендации", f"""
 <form class="knobs" method="get">
-  <label title="0 — неуслышанное у твоих артистов, 1 — новые артисты и непохожее на то, что ты уже любишь">explore <input type="range" name="explore" min="0" max="1" step="0.05" value="{explore}" oninput="this.nextElementSibling.value=this.value"><output>{explore}</output></label>
-  <label title="0 — популярное, 1 — альбомы с маленьким числом слушателей">niche <input type="range" name="niche" min="0" max="1" step="0.05" value="{niche}" oninput="this.nextElementSibling.value=this.value"><output>{niche}</output></label>
-  <label>n <input type="number" name="n" min="1" max="200" value="{n}" style="width:4em"></label>
+  <label class="slider" title="влево — неуслышанные альбомы твоих артистов; вправо — новые артисты и то, что не похоже на уже любимое">
+    <span class="end">знакомое</span><input type="range" name="explore" min="0" max="1" step="0.05" value="{explore}"><span class="end">новое</span></label>
+  <label class="slider" title="влево — известные альбомы (много слушателей); вправо — малоизвестные (мало слушателей на deezer)">
+    <span class="end">популярное</span><input type="range" name="niche" min="0" max="1" step="0.05" value="{niche}"><span class="end">малоизвестное</span></label>
+  <label>сколько <input type="number" name="n" min="1" max="200" value="{n}" style="width:4em"></label>
   <label>вкус <select name="mode"><option value="">все</option>{opts}</select></label>
   <label><input type="checkbox" name="group" value="1" {"checked" if group else ""}> по группам</label>
   <label><input type="checkbox" name="heard" value="1" {"checked" if show_heard else ""}> показывать уже слушанное</label>

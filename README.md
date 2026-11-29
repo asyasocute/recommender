@@ -24,7 +24,7 @@ uv run python -m recommender.web      # http://127.0.0.1:8000
 ```
 
 tabs:
-- **рекомендации**: explore / niche knobs, taste-mode filter, «по группам», hover card «почему», «перемешать», hide-my-list checkbox, feedback metric at the bottom.
+- **рекомендации**: sliders «знакомое ↔ новое» (url param explore) and «популярное ↔ малоизвестное» (niche), taste-mode filter, «по группам», hover card «почему», «перемешать», hide-my-list checkbox, feedback metric at the bottom.
 - **хочу послушать**: my list (add by hand: «artist — album» per line), rym wishlist, дослушать (started albums the model thinks fit).
 - **оценить**: marked «слушала» or finished by scrobbles, not rated yet; «хочу переслушать» moves an album back to my list.
 - **скрыто**: «не хочу».

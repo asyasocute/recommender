@@ -41,3 +41,5 @@ td.info { position:relative; }
 .why div { margin:2px 0; }
 .why b { font-weight:600; }
 tr:hover .why { display:block; }
+label.slider { gap:6px; }
+label.slider .end { color:var(--muted); font-size:12px; }
