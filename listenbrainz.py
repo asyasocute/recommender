@@ -35,11 +35,17 @@ class ListenBrainz:
             if wait > 0:
                 time.sleep(wait)
             self._last[service] = time.monotonic()
-            r = self.http.get(url, params=params)
+            try:
+                r = self.http.get(url, params=params)
+            except httpx.HTTPError:  # dropped connection / timeout: retry, never cache
+                time.sleep(2 ** attempt + 2)
+                continue
             if r.status_code in (429, 503) or r.status_code >= 500:  # musicbrainz says 503 when busy
                 time.sleep(2 ** attempt + 2)
                 continue
             break
+        else:
+            return {}  # gave up: unknown for now, not cached
         if r.status_code == 200:
             try:
                 data = r.json()

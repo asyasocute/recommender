@@ -433,7 +433,7 @@ def _finished(p) -> bool:
     return p.get("heard_state") == "finished" if "heard_state" in p else p.get("heard", 0) >= HEARD_MIN_TRACKS
 
 
-def rank(pool: list[dict], explore=0.5, niche=0.5, n=30, rng_seed=None, hide_heard=True) -> list[dict]:
+def rank(pool: list[dict], explore=0.5, niche=0.5, n=30, rng_seed=None, hide_heard=True, min_tau=0.0) -> list[dict]:
     if not pool:
         return []
     f = features(pool, explore, niche)
@@ -441,7 +441,7 @@ def rank(pool: list[dict], explore=0.5, niche=0.5, n=30, rng_seed=None, hide_hea
     # wishlists and albums i started never fall under the fit floor
     keep = f["keep"] | np.array([bool(p["wishlist"]) or p.get("heard_state") in ("started", "repeat") for p in pool])
     rng = random.Random(rng_seed)
-    tau = 0.15 * explore
+    tau = max(0.15 * explore, min_tau)
     noisy = score + np.array([-tau * math.log(-math.log(rng.random() or 1e-12)) for _ in pool])  # gumbel-top-k
     order = _mmr([i for i in np.argsort(-noisy) if keep[i]], noisy, pool)
     out, seen_artists = [], set()

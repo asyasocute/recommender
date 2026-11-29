@@ -1,5 +1,6 @@
 """local web ui. uv run web.py → http://127.0.0.1:8000"""
 import json
+import random
 import re
 import threading
 import traceback
@@ -27,6 +28,9 @@ nav { display:flex; gap:18px; margin-bottom:16px; border-bottom:1px solid var(--
 nav a { text-decoration:none; padding:6px 0; border-bottom:2px solid transparent; }
 nav a.on { border-bottom-color:var(--fg); font-weight:600; }
 .fresh { color:var(--muted); font-size:12px; margin:8px 0 0; }
+.bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin:10px 0 0; }
+.bar.foot { margin-top:24px; padding-top:12px; border-top:1px solid var(--line); }
+a.btn { border:1px solid var(--line); padding:3px 10px; text-decoration:none; }
 .hint { color:var(--muted); font-size:12px; }
 form.knobs { display:flex; gap:20px; align-items:center; flex-wrap:wrap; padding-bottom:16px; border-bottom:1px solid var(--line); }
 form.inline { display:inline; }
@@ -78,6 +82,7 @@ document.addEventListener('submit', async e => {
 
 SOURCE_LABELS = {"lastfm_similar": "похожие на last.fm", "deezer_similar": "похожие на deezer",
                  "scrobble_collabs": "фиты/продюсеры в твоих скробблах"}
+REROLL_TAU = 0.08  # some shuffle even at explore 0, so «перемешать» always changes something
 VIA_LABELS = {"you": "твой артист (по оценкам и прослушиваниям)", "wishlist": "артист из вишлиста"}
 
 
@@ -201,8 +206,10 @@ def _rows(recs, mine, back):
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 30, seed: int | None = None,
-          heard: int = 0, mode: str = "", group: int = 0):
-    explore, niche, n = min(max(explore, 0), 1), min(max(niche, 0), 1), min(max(n, 1), 200)
+          heard: int = 0, mode: str = "", group: int = 0, page: int = 0):
+    explore, niche, n, page = min(max(explore, 0), 1), min(max(niche, 0), 1), min(max(n, 1), 200), max(page, 0)
+    if seed is None:  # a fixed seed keeps «другие» paging through one stable ordering
+        return RedirectResponse(f"/?{urlencode(dict(request.query_params) | {'seed': random.randrange(10**6)})}", status_code=303)
     db = store.connect()
     pool = recommend.load_pool(db) or []
     back = str(request.url.path) + (f"?{request.url.query}" if request.url.query else "")
@@ -212,9 +219,15 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     # my «хочу послушать» list behaves like the rym wishlist: stays in recs, exempt from the fit floor and per-artist cap
     pool = [p | {"wishlist": True} if recommend.album_key(p["artist_key"], p["title"]) in mine else p
             for p in pool if recommend.album_key(p["artist_key"], p["title"]) not in skipped]
-    ranked = recommend.rank(pool, explore, niche, len(pool), seed, hide_heard=not heard) if pool else []
+    ranked = recommend.rank(pool, explore, niche, len(pool), seed, hide_heard=not heard, min_tau=REROLL_TAU) if pool else []
     modes = sorted({(p.get("mode_affinity") or 0, p["mode"]) for p in pool if p.get("mode")}, reverse=True)
-    items = [r | {"rank": i} for i, r in enumerate((r for r in ranked if not mode or r.get("mode") == mode), 1)][:n]
+    allowed = [r | {"rank": i} for i, r in enumerate((r for r in ranked if not mode or r.get("mode") == mode), 1)]
+    pages = max(1, -(-len(allowed) // n))
+    page %= pages  # «другие» wraps around at the end
+    items = allowed[page * n:(page + 1) * n]
+    q = dict(request.query_params)
+    nxt = "/?" + urlencode(q | {"page": page + 1})
+    reroll = "/?" + urlencode({k: v for k, v in q.items() if k != "page"} | {"seed": random.randrange(10**6)})
     if group:
         # the same top-n as the plain list, just laid out by taste mode (modes i like most first)
         body = ""
@@ -236,13 +249,16 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
   <label>вкус <select name="mode"><option value="">все</option>{opts}</select></label>
   <label><input type="checkbox" name="group" value="1" {"checked" if group else ""}> по группам</label>
   <label><input type="checkbox" name="heard" value="1" {"checked" if heard else ""}> показывать уже слушанное</label>
+  <input type="hidden" name="seed" value="{seed}">
   <button>показать</button>
-  <span class="status">{status}</span>
 </form>
-<form method="post" action="/sync" style="padding:8px 0 0"><button>обновить</button>
-  <span class="hint">берёт свежий экспорт rym из ~/Downloads, новые скробблы с last.fm и пересобирает кандидатов (несколько минут)</span></form>
-<div class="fresh">{_freshness(db)}</div>
-{empty}{body}""")
+<div class="bar"><a class="btn" href="{escape(nxt)}" title="следующие {n} из той же выдачи">другие →</a>
+  <a class="btn" href="{escape(reroll)}" title="та же выдача, другой случайный порядок">перемешать</a>
+  <span class="hint">страница {page + 1} из {pages}</span></div>
+{empty}{body}
+<div class="bar foot"><form method="post" action="/sync" class="inline"><button>обновить данные</button></form>
+  <span class="hint">свежий экспорт rym из ~/Downloads + новые скробблы с last.fm → пересобрать кандидатов (несколько минут). {status}</span></div>
+<div class="fresh">{_freshness(db)}</div>""")
 
 
 def _freshness(db) -> str:
