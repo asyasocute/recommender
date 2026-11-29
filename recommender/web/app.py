@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from recommender import candidates, heard, rank, rym, sources, store, sync, text, viz
 from recommender.clients import deezer
+from recommender.paths import PORT, PROFILE
 
 app = FastAPI()
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
@@ -49,8 +50,8 @@ def _page(db, path, title, body):
                    f'{label}{f" <span class=m>{counts[href]}</span>" if counts.get(href) else ""}</a>' for href, label in TABS)
     refresh = '<meta http-equiv="refresh" content="5">' if state["busy"] else ""
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-{refresh}<title>{title}</title><link rel="stylesheet" href="/static/style.css"></head><body>
-<nav>{tabs}</nav>
+{refresh}<title>{title}{f" · {PROFILE}" if PROFILE else ""}</title><link rel="stylesheet" href="/static/style.css"></head><body>
+<nav>{tabs}{f'<span class="status">профиль {escape(PROFILE)}</span>' if PROFILE else ""}</nav>
 {body}<script src="/static/app.js"></script></body></html>"""
 
 
@@ -244,10 +245,15 @@ def _feedback(db, days=30) -> str:
     lines = []
     for label, cond in (("наши", "key not in (select key from rym_recs)"), ("от rym", "key in (select key from rym_recs)")):
         row = db.execute(f"""
-            with s as (select key from seen where datetime(first_shown_at) >= datetime('now', '-{days} days') and {cond})
+            with s as (select key, first_shown_at from seen
+                       where datetime(first_shown_at) >= datetime('now', '-{days} days') and {cond}
+                         and not exists (select 1 from my_wishlist w where w.key = seen.key and w.added_at < seen.first_shown_at))
             select count(*),
-                   sum(key in (select key from my_wishlist)), sum(key in (select key from my_heard)), sum(key in (select key from my_skip))
+                   sum(exists (select 1 from my_wishlist w where w.key = s.key and w.added_at >= s.first_shown_at)),
+                   sum(exists (select 1 from my_heard h where h.key = s.key and h.added_at >= s.first_shown_at)),
+                   sum(exists (select 1 from my_skip k where k.key = s.key and k.added_at >= s.first_shown_at))
             from s""").fetchone()
+        # only marks made after the album was shown, and not albums already on my list: those were never discoveries
         n, want, heard, skip = (x or 0 for x in row)
         if not n:
             continue
@@ -431,7 +437,7 @@ def _safe_back(back: str) -> str:
     return back if back.startswith("/") and not back.startswith(("//", "/\\")) else "/"
 
 
-LOCAL_ORIGINS = {"http://127.0.0.1:8000", "http://localhost:8000"}
+LOCAL_ORIGINS = {f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"}
 
 
 @app.middleware("http")

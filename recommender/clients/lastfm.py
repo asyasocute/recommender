@@ -2,7 +2,7 @@ import json
 import time
 from datetime import datetime, timezone
 from recommender import store
-from recommender.paths import ENV
+from recommender.paths import ENV, PROFILE_ENV
 
 import httpx
 
@@ -13,7 +13,12 @@ MAX_AGE_DAYS = {"artist.getSimilar": 30, "artist.getTopAlbums": 30}  # change as
 
 
 def env() -> dict[str, str]:
-    return dict(l.split("=", 1) for l in ENV.read_text().split() if "=" in l)
+    """.env, then the profile's overrides (its RYM_USER / LASTFM_USER)"""
+    out = {}
+    for path in (ENV, PROFILE_ENV):
+        if path and path.exists():
+            out |= dict(l.split("=", 1) for l in path.read_text().split() if "=" in l)
+    return out
 
 
 class LastFM:
