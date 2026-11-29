@@ -26,7 +26,7 @@ from deezer import Deezer, deezer_similar
 from lastfm import LastFM
 from listenbrainz import listenbrainz_similar
 
-N_NEW_ARTISTS = 250
+N_NEW_ARTISTS = 400
 N_KNOWN_ARTISTS = 300
 ALBUMS_PER_ARTIST = 5
 N_MODES = 12
@@ -85,6 +85,7 @@ def library(db, seeds: sources.Seeds):
                 "queries": [n for n in (artists[0]["latin"], artists[0]["name"]) if n]}
         for a in artists:
             key = seeds.alias.get(sources.norm(a["latin"] or a["name"])) or sources.norm(a["latin"] or a["name"])
+            item.setdefault("artist_key", key)
             out[(key, norm_title(r["title"] or ""))] = item
     return out
 
@@ -197,10 +198,12 @@ def build_pool(db) -> list[dict]:
     heard = scrobbled_albums(db, seeds)
 
     fused = sources.fuse(*CANDIDATE_SOURCES, weights=SOURCE_WEIGHTS)(db, seeds)
-    new = sorted(((k, c) for k, c in fused.items() if k not in known and not NOT_AN_ARTIST.search(c["name"])),
+    # similar artists from every source, known ones included: an artist i've heard a little of is neither "new" nor among
+    # my top seeds, and used to fall through both (mbv, daft punk, sade, yung lean in the album eval). only disliked ones go
+    new = sorted(((k, c) for k, c in fused.items() if seeds.weight.get(k, 0.0) >= 0 and not NOT_AN_ARTIST.search(c["name"])),
                  key=lambda kv: -kv[1]["score"])[:N_NEW_ARTISTS]
-    artists = {k: {"name": c["name"], "artist_score": c["score"], "via": _dedupe_via(c["via"])[:3], "known": False, "queries": [c["name"]],
-                   "sources": c["sources"]} for k, c in new}
+    artists = {k: {"name": c["name"], "artist_score": c["score"], "via": _dedupe_via(c["via"])[:3], "known": k in known,
+                   "queries": list(dict.fromkeys(seeds.query_names.get(k, []) + [c["name"]])), "sources": c["sources"]} for k, c in new}
     top_rrf = new[0][1]["score"] if new else 1.0
     for rank, (k, w) in enumerate(seeds.top(N_KNOWN_ARTISTS)):
         artists[k] = {"name": seeds.name[k], "artist_score": top_rrf / (1 + rank * 0.05), "via": [("you", round(w, 2))],
@@ -304,7 +307,7 @@ def build_pool(db) -> list[dict]:
     X = dv.fit_transform([t for _, t in rated] + [p["tags"] for p in pool])
     X = normalize(TfidfTransformer().fit_transform(X))
     Xr, Xp = X[: len(rated)], X[len(rated):]
-    w = np.array([item["rating"] - seeds.mean for item, _ in rated])
+    w = np.array([seeds.rating_weight(item["rating"], item["artist_key"]) for item, _ in rated])
     pos = normalize(np.asarray(Xr.T @ np.clip(w, 0, None)).reshape(1, -1))
     neg = normalize(np.asarray(Xr.T @ np.clip(-w, 0, None)).reshape(1, -1))
     liked = Xr[w > 0]
@@ -395,6 +398,37 @@ def load_heard(db) -> list[dict]:
     except Exception:
         return []
     return json.loads(row[0]) if row else []
+
+
+SEPARATOR = re.compile(r"\s+[—–-]\s+")
+
+
+def parse_line(line: str) -> tuple[str, str] | None:
+    """«artist — album» (also – or -); None if there's no separator"""
+    parts = SEPARATOR.split(line.strip(), maxsplit=1)
+    return (parts[0].strip(), parts[1].strip()) if len(parts) == 2 and all(parts) else None
+
+
+def resolve_album(dz: Deezer, fm: LastFM, artist: str, title: str) -> dict:
+    """a hand-typed «artist — album or track» → album info for my_wishlist. tries a deezer album, then a deezer track
+    (→ the album it's on), then last.fm; falls back to the text as typed"""
+    want_a, want_t = sources.norm(artist), norm_title(title)
+    for al in dz.get("/search/album", q=f"{artist} {title}", limit=10).get("data", []):
+        if sources.norm(al["artist"]["name"]) == want_a and norm_title(al["title"]) == want_t:
+            return {"artist": al["artist"]["name"], "title": al["title"], "cover": al.get("cover_medium"), "url": al["link"], "found": "deezer"}
+    for tr in dz.get("/search", q=f"{artist} {title}", limit=10).get("data", []):
+        if sources.norm(tr["artist"]["name"]) == want_a and norm_title(tr["title"]) == want_t:
+            al = tr["album"]
+            return {"artist": tr["artist"]["name"], "title": al["title"], "cover": al.get("cover_medium"),
+                    "url": f"https://www.deezer.com/album/{al['id']}", "found": "deezer (по треку)"}
+    if info := fm.album_info(artist, title):
+        cover = next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)
+        return {"artist": info.get("artist") or artist, "title": info.get("name") or title, "cover": cover, "url": info.get("url"), "found": "last.fm"}
+    return {"artist": artist, "title": title, "cover": None, "url": None, "found": None}
+
+
+assert parse_line("Bladee — Eversince") == ("Bladee", "Eversince") and parse_line("100 gecs - 1000 gecs") == ("100 gecs", "1000 gecs")
+assert parse_line("just a title") is None and parse_line("Jay-Z — 4:44") == ("Jay-Z", "4:44")
 
 
 def save_pool(db, pool):

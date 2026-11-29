@@ -21,8 +21,8 @@ app = FastAPI()
 state = {"busy": False, "log": ""}
 
 CSS = """
-:root { --fg:#111; --bg:#fff; --muted:#777; --line:#e5e5e5; }
-@media (prefers-color-scheme: dark) { :root { --fg:#e8e8e8; --bg:#111; --muted:#888; --line:#2a2a2a; } }
+:root { --fg:#111; --bg:#fff; --muted:#777; --line:#e5e5e5; --hover:#f6f6f6; }
+@media (prefers-color-scheme: dark) { :root { --fg:#e8e8e8; --bg:#111; --muted:#888; --line:#2a2a2a; --hover:#181818; } }
 body { font: 14px/1.45 -apple-system, system-ui, sans-serif; color:var(--fg); background:var(--bg); max-width:860px; margin:24px auto; padding:0 16px; }
 nav { display:flex; gap:18px; margin-bottom:16px; border-bottom:1px solid var(--line); }
 nav a { text-decoration:none; padding:6px 0; border-bottom:2px solid transparent; }
@@ -30,25 +30,33 @@ nav a.on { border-bottom-color:var(--fg); font-weight:600; }
 .fresh { color:var(--muted); font-size:12px; margin:8px 0 0; }
 .bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin:10px 0 0; }
 .bar.foot { margin-top:24px; padding-top:12px; border-top:1px solid var(--line); }
-a.btn { border:1px solid var(--line); padding:3px 10px; text-decoration:none; }
+a.btn { text-decoration:none; display:inline-block; }
+form.add { display:flex; gap:8px; align-items:flex-start; margin:8px 0; }
+form.add textarea { flex:1; font:inherit; padding:6px; background:var(--bg); color:var(--fg); border:1px solid var(--line); }
 .hint { color:var(--muted); font-size:12px; }
 form.knobs { display:flex; gap:20px; align-items:center; flex-wrap:wrap; padding-bottom:16px; border-bottom:1px solid var(--line); }
 form.inline { display:inline; }
 label { display:flex; gap:8px; align-items:center; }
 input[type=range] { width:140px; }
-button { font:inherit; padding:4px 10px; }
-button.small { font-size:12px; padding:1px 6px; }
+button, a.btn, select, input[type=number] { font:inherit; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:3px; }
+button, a.btn { padding:4px 10px; cursor:pointer; }
+button:hover, a.btn:hover { border-color:var(--muted); }
+button.small { font-size:12px; padding:1px 7px; color:var(--muted); }
+button.small:hover { color:var(--fg); }
+select, input[type=number] { padding:2px 4px; }
 table { width:100%; border-collapse:collapse; margin-top:8px; }
 td { padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+tr:hover td { background:var(--hover); }
 td.n { color:var(--muted); width:2em; text-align:right; }
 td.act { width:8em; text-align:right; }
 td.act form { display:block; margin-bottom:4px; }
-img { width:44px; height:44px; display:block; }
-h2 { font-size:15px; margin:24px 0 4px; }
+img { width:44px; height:44px; display:block; border-radius:2px; object-fit:cover; }
+h2 { font-size:15px; margin:28px 0 4px; }
+h2 .m { font-weight:normal; }
 .t { font-weight:600; }
 .m, .via { color:var(--muted); font-size:12px; }
 a { color:inherit; }
-.tag { font-size:11px; border:1px solid var(--line); padding:0 4px; margin-left:6px; }
+.tag { font-size:11px; color:var(--muted); border:1px solid var(--line); border-radius:3px; padding:0 5px; margin-left:6px; white-space:nowrap; }
 .status { color:var(--muted); font-size:12px; margin-left:auto; }
 td.info { position:relative; }
 .why { display:none; position:absolute; left:0; top:calc(100% - 4px); z-index:10; width:min(560px, 85vw); pointer-events:none;
@@ -303,8 +311,12 @@ def _plain_row(r, note, action, label, back):
 TODO_SHOWN = 100
 
 
+def _added_note(added: str) -> str:
+    return f'<div class="m">{escape(added)}</div>' if added else ""
+
+
 @app.get("/wishlist", response_class=HTMLResponse)
-def wishlist():
+def wishlist(added: str = ""):
     db = store.connect()
     mine = db.execute("select * from my_wishlist order by added_at desc").fetchall()
     scored, by_key = _pool_index(db)
@@ -330,6 +342,10 @@ def wishlist():
     return _page(db, "/wishlist", "хочу послушать", f"""
 
 <h2>мой список ({len(mine)})</h2><div class="m">то, что ты отметила «хочу послушать»; эти альбомы остаются и в рекомендациях</div>
+<form method="post" action="/add" class="add">
+  <textarea name="lines" rows="3" placeholder="добавить руками: по строке «артист — альбом» (можно трек, найду его альбом)"></textarea>
+  <button>добавить</button>
+</form>{_added_note(added)}
 <table>{"".join(rows) or '<tr><td class="m">пусто — жми «хочу послушать» в рекомендациях</td></tr>'}</table>
 <h2>вишлист на rym ({len(rym)} из {rym_n})</h2><div class="m">из последнего экспорта, меняется на самом rym; сверху то, что лучше подходит по вкусу</div>
 <table>{_rows(list(rym.values()), mine_keys, "/wishlist")}</table>
@@ -405,6 +421,30 @@ def want(key: str, artist: str, title: str, cover: str = "", url: str = "", back
         db.execute("insert or ignore into my_wishlist values (?,?,?,?,?,?)",
                    (key, artist, title, cover or None, url or None, datetime.now(timezone.utc).isoformat(timespec="seconds")))
     return RedirectResponse(_safe_back(back), status_code=303)
+
+
+@app.post("/add")
+async def add(request: Request):
+    """hand-typed «artist — album» lines → my_wishlist (form posted urlencoded; parsed by hand, no multipart dependency)"""
+    from urllib.parse import parse_qs
+    text = parse_qs((await request.body()).decode()).get("lines", [""])[0]
+    db = store.connect()
+    dz, fm, seeds = recommend.Deezer(db), recommend.LastFM(db), sources.Seeds(db)
+    ok, bad = [], []
+    for line in filter(str.strip, text.splitlines()):
+        parsed = recommend.parse_line(line)
+        if not parsed:
+            bad.append(line.strip())
+            continue
+        a = recommend.resolve_album(dz, fm, *parsed)
+        k = sources.norm(a["artist"])
+        key = recommend.album_key(seeds.alias.get(k, k), a["title"])
+        with db:
+            db.execute("insert or ignore into my_wishlist values (?,?,?,?,?,?)",
+                       (key, a["artist"], a["title"], a["cover"], a["url"], datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        ok.append(f"{a['artist']} — {a['title']}" + (f" ({a['found']})" if a["found"] else " (не нашла, добавлено как написано)"))
+    note = (f"добавлено {len(ok)}: " + "; ".join(ok) if ok else "") + (f" · не поняла строки (нужно «артист — альбом»): {'; '.join(bad)}" if bad else "")
+    return RedirectResponse("/wishlist?" + urlencode({"added": note}), status_code=303)
 
 
 @app.post("/unwant")

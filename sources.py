@@ -10,6 +10,8 @@ from lastfm import LastFM
 
 SCROBBLE_WEIGHT = 0.3
 HALF_LIFE_DAYS = 180
+BUSY_SHARE = 0.05         # top 5% of artists by decayed plays = "listening a lot right now"
+LOW_RATING_SHRINK = 1.0   # set to 0.5 to halve low ratings of busy artists (user: opinions change "по-разному"); pending eval
 COLLAB = re.compile(r"\s(&|x|×|feat\.?|ft\.?|with|vs\.?)\s|,|&", re.I)
 
 
@@ -31,17 +33,23 @@ class Seeds:
         rows = db.execute("select artists, rating from ratings where rating is not null").fetchall()
         mean = sum(r["rating"] for r in rows) / len(rows)
         self.mean = mean
+        now = time.time()
+        plays: dict[str, float] = defaultdict(float)
+        for r in db.execute("select artist, uts from scrobbles"):
+            plays[r["artist"]] += 0.5 ** ((now - r["uts"]) / 86400 / HALF_LIFE_DAYS)
+        # scrobble keys first: the low-rating shrink below needs to know who i'm listening to now
+        self.recent: dict[str, float] = defaultdict(float)
+        for artist, p in plays.items():
+            self.recent[self._key(artist)] += p
+        busy = sorted(self.recent.values())[int(len(self.recent) * (1 - BUSY_SHARE))] if self.recent else math.inf
+        self.busy = {k for k, p in self.recent.items() if p >= busy}
         for r in rows:
             for a in json.loads(r["artists"]):
                 key = self._key(a["latin"] or a["name"], a["name"])
                 if key in exclude_keys:
                     continue
-                self.weight[key] += r["rating"] - mean
+                self.weight[key] += self.rating_weight(r["rating"], key)
                 self.query_names.setdefault(key, [n for n in (a["name"], a["latin"]) if n])
-        now = time.time()
-        plays: dict[str, float] = defaultdict(float)
-        for r in db.execute("select artist, uts from scrobbles"):
-            plays[r["artist"]] += 0.5 ** ((now - r["uts"]) / 86400 / HALF_LIFE_DAYS)
         for artist, p in plays.items():
             key = self._key(artist)
             if key in exclude_keys:
@@ -49,6 +57,11 @@ class Seeds:
             self.weight[key] += scrobble_weight * math.log1p(p)
             self.query_names.setdefault(key, [artist])
             self.query_names[key].insert(0, artist)  # the last.fm spelling is the best query
+
+    def rating_weight(self, rating: float, key: str) -> float:
+        """rating − mean; a low rating of an artist i'm listening to a lot right now counts half (likely outdated)"""
+        w = rating - self.mean
+        return w * LOW_RATING_SHRINK if w < 0 and key in self.busy else w
 
     def _key(self, *names: str) -> str:
         keys = [norm(n) for n in names if n]

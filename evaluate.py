@@ -187,3 +187,34 @@ if __name__ == "__main__":
         for fn in (sources.scrobble_collabs, sources.fuse(sources.lastfm_similar, deezer_similar),
                    sources.fuse(sources.lastfm_similar, deezer_similar, sources.scrobble_collabs)):
             print(f"{fn.__name__} recall@k:", recall_at_k(fn, db), flush=True)
+
+
+def robustness(db, noise=0.15, runs=3, top=50, seed=0, steps=(-1.0, -0.5, 0.5, 1.0)):
+    """how much the top of the list moves when a share of my ratings is randomly nudged by ±0.5–1 star
+    (stand-in for careless or outdated ratings). returns overlap of the top-`top` with the clean run per noisy run"""
+    def top_keys(pool):
+        f = recommend.features(pool, 0.5, 0.5)
+        order = [i for i in np.argsort(-f["score"]) if f["keep"][i]]
+        return {recommend.album_key(pool[i]["artist_key"], pool[i]["title"]) for i in order[:top]}
+
+    clean = top_keys(recommend.build_pool(db))
+    rng = random.Random(seed)
+    out = []
+    tmpdir = Path(tempfile.mkdtemp())
+    try:
+        for i in range(runs):
+            path = tmpdir / f"noisy{i}.db"
+            dst = sqlite3.connect(path)
+            db.backup(dst)
+            dst.close()
+            tmp = store.connect(path)
+            rows = tmp.execute("select album_id, rating from ratings where rating is not null").fetchall()
+            with tmp:
+                for r in rng.sample(rows, int(noise * len(rows))):
+                    new = min(5.0, max(0.5, r["rating"] + rng.choice(steps)))
+                    tmp.execute("update ratings set rating = ? where album_id = ?", (new, r["album_id"]))
+            out.append(round(len(clean & top_keys(recommend.build_pool(tmp))) / top, 2))
+            tmp.close()
+    finally:
+        shutil.rmtree(tmpdir)
+    return out
