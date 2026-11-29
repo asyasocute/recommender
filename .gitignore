@@ -1,0 +1,10 @@
+.chrome/
+.env
+.venv/
+cache/
+data/
+__pycache__/
+*.pyc
+.DS_Store
+# old rym fetcher: kept locally, not published (rym forbids scraping)
+fetch.py
