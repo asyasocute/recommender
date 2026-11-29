@@ -24,14 +24,16 @@ import sources
 import store
 from deezer import Deezer, deezer_similar
 from lastfm import LastFM
+from listenbrainz import listenbrainz_similar
 
 N_NEW_ARTISTS = 250
 N_KNOWN_ARTISTS = 300
 ALBUMS_PER_ARTIST = 5
 N_MODES = 12
 # artist-level eval 2026-11-29: adding scrobble_collabs at 0.7 → recall@50/100/200 0.35/0.42/0.47 → 0.38/0.44/0.51, @25 same
-CANDIDATE_SOURCES = (sources.lastfm_similar, deezer_similar, sources.scrobble_collabs)
-SOURCE_WEIGHTS = (1.0, 1.0, 0.7)
+# + listenbrainz lb-radio at 1.0 → 0.339/0.432/0.508/0.542. genius graph at 0.35 hurts @25 (mainstream producers) → not in yet
+CANDIDATE_SOURCES = (sources.lastfm_similar, deezer_similar, sources.scrobble_collabs, listenbrainz_similar)
+SOURCE_WEIGHTS = (1.0, 1.0, 0.7, 1.0)
 JUNK_TAGS = re.compile(r"^(\d{4}s?|\d0s|seen live|albums? i own|favou?rites?|favou?rite albums?|my .*|best .*|awesome|love|amazing|beautiful|good|"
                        r"spotify|soundcloud|bandcamp|vinyl|cd|lp|ep|album|mixtape|under \d+ listeners|.*\d+ listeners|"
                        # insult/troll tags (last.fm users tag what they hate)
@@ -153,25 +155,12 @@ def scrobble_stats(db, seeds: sources.Seeds) -> dict[tuple[str, str], dict]:
     return out
 
 
-ARTIST_BREADTH = 5  # one track on repeat counts as «дослушать» only if i listen to this artist beyond it
-
-
-def artist_breadth(db, seeds: sources.Seeds) -> dict[str, int]:
-    """artist key → distinct tracks of theirs i scrobbled"""
-    out: dict[str, int] = {}
-    for r in db.execute("select artist, count(distinct track) n from scrobbles group by artist"):
-        k = seeds.alias.get(sources.norm(r[0]), sources.norm(r[0]))
-        out[k] = out.get(k, 0) + r[1]
-    return out
-
-
-def heard_state(n_heard: int, total: int | None, top_plays: int, breadth: int = ARTIST_BREADTH) -> str | None:
-    """finished / started / repeat / None. a single track (a hit like «Tik Tok», a collab single) is not a started album
-    unless it's on repeat, from an artist i otherwise listen to, on a real album (≥4 tracks)"""
+def heard_state(n_heard: int, total: int | None, top_plays: int) -> str | None:
+    """finished / started / repeat / None. whether a started album is worth finishing is the model's call (fit), not this"""
     if not n_heard:
         return None
-    if n_heard == 1 and not (top_plays >= REPEAT_PLAYS and breadth >= ARTIST_BREADTH and (total or 0) >= 4):
-        return None
+    if n_heard == 1 and (total or 0) < 4:
+        return None  # one track of a single / unknown-length release
     if total and n_heard / total >= FINISHED or (not total and n_heard >= HEARD_MIN_TRACKS):
         return "finished"
     return "repeat" if top_plays >= REPEAT_PLAYS else "started"
@@ -179,12 +168,11 @@ def heard_state(n_heard: int, total: int | None, top_plays: int, breadth: int = 
 
 assert heard_state(9, 12, 3) == "finished" and heard_state(2, 12, 30) == "repeat" and heard_state(3, 12, 2) == "started"
 assert heard_state(0, 12, 0) is None and heard_state(4, None, 1) == "finished"
-assert heard_state(1, 18, 13, breadth=1) is None and heard_state(1, 18, 13, breadth=25) == "repeat" and heard_state(1, 2, 30, breadth=25) is None
-assert heard_state(1, 12, 2, breadth=25) is None
+assert heard_state(1, 18, 13) == "repeat" and heard_state(1, 18, 2) == "started" and heard_state(1, 2, 30) is None
 
 
 def _attach_heard(db, seeds, pool, dz, fm):
-    stats, breadth = scrobble_stats(db, seeds), artist_breadth(db, seeds)
+    stats = scrobble_stats(db, seeds)
     for p in pool:
         st = stats.get((p["artist_key"], norm_title(p["title"]))) or stats.get((sources.norm(p["artist"]), norm_title(p["title"])))
         if not st:
@@ -198,7 +186,7 @@ def _attach_heard(db, seeds, pool, dz, fm):
             tracks = (info.get("tracks") or {}).get("track") or []
             total = len(tracks) if isinstance(tracks, list) else 1
         p.update(heard=len(st["tracks"]), heard_plays=st["plays"], album_tracks=total or None, top_track=st.get("top"),
-                 heard_state=heard_state(len(st["tracks"]), total, st.get("top", ("", 0))[1], breadth.get(p["artist_key"], 0)))
+                 heard_state=heard_state(len(st["tracks"]), total, st.get("top", ("", 0))[1]))
 
 
 def build_pool(db) -> list[dict]:
@@ -291,6 +279,23 @@ def build_pool(db) -> list[dict]:
             "heard": heard.get((k, norm_title(r["title"])), 0),
         })
 
+    # albums i started but that aren't candidates yet: add them so the model can say whether they're worth finishing
+    in_pool = {album_key(p["artist_key"], p["title"]) for p in pool}
+    for h in build_heard(db):
+        if h["state"] not in ("started", "repeat") or h["key"] in in_pool:
+            continue
+        k = h["key"].split("|", 1)[0]
+        info = fm.album_info(h["artist"], h["title"])
+        cover = next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)
+        a = artists.get(k)
+        pool.append({
+            "artist_key": k, "artist": h["artist"], "title": h["title"], "year": "", "type": "album", "fans": 0,
+            "deezer_url": None, "lastfm_url": info.get("url"), "cover": cover, "wishlist": False, "known_artist": True,
+            "artist_score": a["artist_score"] if a else 0.0, "via": [("you", 0)], "sources": [],
+            "tags": album_tags(fm, [h["artist"]], h["title"]), "stature": stature(fm, [h["artist"]]).get(norm_title(h["title"])),
+        })
+        in_pool.add(h["key"])
+
     _attach_heard(db, seeds, pool, dz, fm)
 
     # my tag profile: rated albums weighted by (rating - mean)
@@ -357,7 +362,7 @@ def build_heard(db) -> list[dict]:
         k = (seeds.alias.get(a, a), norm_title(r["album"]))
         if k not in rated and not NOT_A_RELEASE.search(r["album"]):
             names.setdefault(k, (r["artist"], r["album"], r["last"]))
-    out, breadth = [], artist_breadth(db, seeds)
+    out = []
     for k, st in scrobble_stats(db, seeds).items():
         if k not in names:
             continue
@@ -371,7 +376,7 @@ def build_heard(db) -> list[dict]:
             continue  # a single, not an album
         out.append({"key": f"{k[0]}|{k[1]}", "artist": artist, "title": album, "tracks": len(st["tracks"]), "total": total or None,
                     "plays": st["plays"], "top": top, "last": last,
-                    "state": heard_state(len(st["tracks"]), total or None, top[1], breadth.get(k[0], 0))})
+                    "state": heard_state(len(st["tracks"]), total or None, top[1])})
     return sorted(out, key=lambda h: -h["last"])
 
 
@@ -457,8 +462,7 @@ def rank(pool: list[dict], explore=0.5, niche=0.5, n=30, rng_seed=None, hide_hea
         return []
     f = features(pool, explore, niche)
     score = f["score"]
-    # wishlists and albums i started never fall under the fit floor
-    keep = f["keep"] | np.array([bool(p["wishlist"]) or p.get("heard_state") in ("started", "repeat") for p in pool])
+    keep = f["keep"] | np.array([bool(p["wishlist"]) for p in pool])  # wishlists never fall under the fit floor
     rng = random.Random(rng_seed)
     tau = max(0.15 * explore, min_tau)
     noisy = score + np.array([-tau * math.log(-math.log(rng.random() or 1e-12)) for _ in pool])  # gumbel-top-k

@@ -112,13 +112,22 @@ def segment(fm, artists) -> str:
     return "sc rap" if SC_RAP.search(tags) else "rap" if RAP.search(tags) else "other"
 
 
-def album_metrics(folds_data, fm, explore=0.5, niche=0.5, w=recommend.FIT_WEIGHTS):
+BASELINES = {
+    "random": lambda pool, rng: rng.random(len(pool)),
+    "popular": lambda pool, rng: np.log1p([p["fans"] for p in pool]),  # most deezer fans first
+}
+
+
+def album_metrics(folds_data, fm, explore=0.5, niche=0.5, w=recommend.FIT_WEIGHTS, baseline=None):
     """per segment: share of liked held-out albums that reach the pool; mean score percentile of liked vs disliked
     among all candidates; auc liked-vs-disliked; share of liked in the top 100"""
     acc = {}
     for held, pool, idx in folds_data:
-        f = recommend.features(pool, explore, niche, w)
-        s = np.where(f["keep"], f["score"], -np.inf)
+        if baseline:
+            s = BASELINES[baseline](pool, np.random.default_rng(0))
+        else:
+            f = recommend.features(pool, explore, niche, w)
+            s = np.where(f["keep"], f["score"], -np.inf)
         pct = recommend._pct(s)
         top = set(np.argsort(-s)[:100])
         for r, j in zip(held, idx):
@@ -167,6 +176,10 @@ if __name__ == "__main__":
         for ex in (0.0, 0.5, 1.0):
             print(f"explore {ex}:")
             for seg, m in sorted(album_metrics(data, fm, explore=ex).items()):
+                print(f"  {seg:7} {m}")
+        for b in BASELINES:
+            print(f"baseline {b}:")
+            for seg, m in sorted(album_metrics(data, fm, baseline=b).items()):
                 print(f"  {seg:7} {m}")
     else:
         print(f"loved artists: {len(loved_artists(db, sources.Seeds(db)))}")

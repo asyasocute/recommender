@@ -81,8 +81,10 @@ document.addEventListener('submit', async e => {
 """
 
 SOURCE_LABELS = {"lastfm_similar": "похожие на last.fm", "deezer_similar": "похожие на deezer",
-                 "scrobble_collabs": "фиты/продюсеры в твоих скробблах"}
-REROLL_TAU = 0.08  # some shuffle even at explore 0, so «перемешать» always changes something
+                 "scrobble_collabs": "фиты/продюсеры в твоих скробблах", "listenbrainz_similar": "слушают вместе (listenbrainz)"}
+# sampling noise floor: big enough that «перемешать» draws a fresh n from the whole good part of the ranking
+# (the top ~100 are close in score), small enough that weak fits stay rare. explore adds more on top.
+REROLL_TAU = 0.10
 VIA_LABELS = {"you": "твой артист (по оценкам и прослушиваниям)", "wishlist": "артист из вишлиста"}
 
 
@@ -189,7 +191,9 @@ def _rows(recs, mine, back):
             action, label = f"/unwant?key={quote(key)}&back={quote(back)}", "✓ в списке"
         else:
             action, label = "/want" + want_qs, "хочу послушать"
-        act = f'<form class="inline" method="post" action="{escape(action)}" data-want="{escape(want_qs)}"><button class="small">{label}</button></form>'
+        # already on the rym wishlist: no point in a second «хочу»
+        act = "" if r["wishlist"] and key not in mine else (
+            f'<form class="inline" method="post" action="{escape(action)}" data-want="{escape(want_qs)}"><button class="small">{label}</button></form>')
         skip_qs = urlencode({"key": key, "artist": r["artist"], "title": r["title"], "back": back})
         act += f'<form class="inline" method="post" action="/heard?{escape(skip_qs)}"><button class="small">слушала</button></form>'
         act += f'<form class="inline" method="post" action="/skip?{escape(skip_qs)}"><button class="small">не хочу</button></form>'
@@ -206,9 +210,9 @@ def _rows(recs, mine, back):
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 30, seed: int | None = None,
-          heard: int = 0, mode: str = "", group: int = 0, page: int = 0):
-    explore, niche, n, page = min(max(explore, 0), 1), min(max(niche, 0), 1), min(max(n, 1), 200), max(page, 0)
-    if seed is None:  # a fixed seed keeps «другие» paging through one stable ordering
+          heard: int = 0, mode: str = "", group: int = 0):
+    explore, niche, n = min(max(explore, 0), 1), min(max(niche, 0), 1), min(max(n, 1), 200)
+    if seed is None:  # the seed lives in the url so a page reload shows the same list
         return RedirectResponse(f"/?{urlencode(dict(request.query_params) | {'seed': random.randrange(10**6)})}", status_code=303)
     db = store.connect()
     pool = recommend.load_pool(db) or []
@@ -221,13 +225,8 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
             for p in pool if recommend.album_key(p["artist_key"], p["title"]) not in skipped]
     ranked = recommend.rank(pool, explore, niche, len(pool), seed, hide_heard=not heard, min_tau=REROLL_TAU) if pool else []
     modes = sorted({(p.get("mode_affinity") or 0, p["mode"]) for p in pool if p.get("mode")}, reverse=True)
-    allowed = [r | {"rank": i} for i, r in enumerate((r for r in ranked if not mode or r.get("mode") == mode), 1)]
-    pages = max(1, -(-len(allowed) // n))
-    page %= pages  # «другие» wraps around at the end
-    items = allowed[page * n:(page + 1) * n]
-    q = dict(request.query_params)
-    nxt = "/?" + urlencode(q | {"page": page + 1})
-    reroll = "/?" + urlencode({k: v for k, v in q.items() if k != "page"} | {"seed": random.randrange(10**6)})
+    items = [r | {"rank": i} for i, r in enumerate((r for r in ranked if not mode or r.get("mode") == mode), 1)][:n]
+    reroll = "/?" + urlencode({k: v for k, v in request.query_params.items() if k != "page"} | {"seed": random.randrange(10**6)})
     if group:
         # the same top-n as the plain list, just laid out by taste mode (modes i like most first)
         body = ""
@@ -252,9 +251,7 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
   <input type="hidden" name="seed" value="{seed}">
   <button>показать</button>
 </form>
-<div class="bar"><a class="btn" href="{escape(nxt)}" title="следующие {n} из той же выдачи">другие →</a>
-  <a class="btn" href="{escape(reroll)}" title="та же выдача, другой случайный порядок">перемешать</a>
-  <span class="hint">страница {page + 1} из {pages}</span></div>
+<div class="bar"><a class="btn" href="{escape(reroll)}" title="заново выбрать {n} из всех хорошо подходящих">перемешать</a></div>
 {empty}{body}
 <div class="bar foot"><form method="post" action="/sync" class="inline"><button>обновить данные</button></form>
   <span class="hint">свежий экспорт rym из ~/Downloads + новые скробблы с last.fm → пересобрать кандидатов (несколько минут). {status}</span></div>
@@ -282,7 +279,8 @@ def _scored(pool):
     if not pool:
         return []
     f = recommend.features(pool)
-    return [p | {k: round(float(f[k][i]), 3) for k in ("fit", "novelty", "obscurity", "stature", "score")} for i, p in enumerate(pool)]
+    return [p | {k: round(float(f[k][i]), 3) for k in ("fit", "novelty", "obscurity", "stature", "score")} | {"keep": bool(f["keep"][i])}
+            for i, p in enumerate(pool)]
 
 
 def _pool_index(db):
@@ -317,16 +315,22 @@ def wishlist():
         if k not in mine_keys and k not in hidden:
             rym.setdefault(k, p)
     rated, skipped = _rated_keys(db), _skipped(db)
-    todo = [h for h in recommend.load_heard(db) if h["state"] in ("repeat", "started") and h["key"] not in rated | skipped]
-    todo.sort(key=lambda h: (h["state"] != "repeat", -h["top"][1] if h["state"] == "repeat" else -h["last"]))
-    todo_rows = "".join(_heard_row(h, (by_key.get(h["key"]) or {}).get("cover"), remove=True) for h in todo[:TODO_SHOWN])
+    started = {}
+    for p in sorted(scored, key=lambda p: -p["score"]):
+        k = recommend.album_key(p["artist_key"], p["title"])
+        if p.get("heard_state") in ("started", "repeat") and k not in rated | skipped:
+            started.setdefault(k, p)
+    todo = [p for p in started.values() if p["keep"]]  # only the ones the model thinks fit me
+    todo_rows = _rows(todo[:TODO_SHOWN], mine_keys, "/wishlist")
     return _page(db, "/wishlist", "хочу послушать", f"""
-<h2>дослушать ({len(todo)})</h2><div class="m">по скробблам: начала, но меньше {int(recommend.FINISHED * 100)}% треков, или гоняла один трек на репите (сверху); показаны первые {min(TODO_SHOWN, len(todo))}</div>
-<table>{todo_rows}</table>
+
 <h2>мой список ({len(mine)})</h2><div class="m">то, что ты отметила «хочу послушать»; эти альбомы остаются и в рекомендациях</div>
 <table>{"".join(rows) or '<tr><td class="m">пусто — жми «хочу послушать» в рекомендациях</td></tr>'}</table>
 <h2>вишлист на rym ({len(rym)} из {rym_n})</h2><div class="m">из последнего экспорта, меняется на самом rym; сверху то, что лучше подходит по вкусу</div>
-<table>{_rows(list(rym.values()), mine_keys, "/wishlist")}</table>""")
+<table>{_rows(list(rym.values()), mine_keys, "/wishlist")}</table>
+<h2>дослушать ({len(todo)})</h2><div class="m">начала (меньше {int(recommend.FINISHED * 100)}% треков по скробблам) и альбом подходит тебе по модели; сверху то, что подходит лучше.
+ ещё {len(started) - len(todo)} начатых не подходят — не показаны</div>
+<table>{todo_rows}</table>""")
 
 
 def _heard_row(h, cover=None, remove=False):
