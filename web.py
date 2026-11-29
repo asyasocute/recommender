@@ -281,6 +281,9 @@ def _plain_row(r, note, action, label, back):
             f'<form class="inline" method="post" action="{action}?key={quote(r["key"])}&back={back}"><button class="small">{label}</button></form></td></tr>')
 
 
+TODO_SHOWN = 100
+
+
 @app.get("/wishlist", response_class=HTMLResponse)
 def wishlist():
     db = store.connect()
@@ -300,9 +303,9 @@ def wishlist():
     rated, skipped = _rated_keys(db), _skipped(db)
     todo = [h for h in recommend.load_heard(db) if h["state"] in ("repeat", "started") and h["key"] not in rated | skipped]
     todo.sort(key=lambda h: (h["state"] != "repeat", -h["top"][1] if h["state"] == "repeat" else -h["last"]))
-    todo_rows = "".join(_heard_row(h, (by_key.get(h["key"]) or {}).get("cover")) for h in todo)
+    todo_rows = "".join(_heard_row(h, (by_key.get(h["key"]) or {}).get("cover")) for h in todo[:TODO_SHOWN])
     return _page(db, "/wishlist", "хочу послушать", f"""
-<h2>дослушать ({len(todo)})</h2><div class="m">по скробблам: начала, но меньше {int(recommend.FINISHED * 100)}% треков, или гоняла один трек на репите (сверху)</div>
+<h2>дослушать ({len(todo)})</h2><div class="m">по скробблам: начала, но меньше {int(recommend.FINISHED * 100)}% треков, или гоняла один трек на репите (сверху); показаны первые {min(TODO_SHOWN, len(todo))}</div>
 <table>{todo_rows}</table>
 <h2>мой список ({len(mine)})</h2><div class="m">то, что ты отметила «хочу послушать»; эти альбомы остаются и в рекомендациях</div>
 <table>{"".join(rows) or '<tr><td class="m">пусто — жми «хочу послушать» в рекомендациях</td></tr>'}</table>
