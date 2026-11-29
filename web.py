@@ -319,7 +319,7 @@ def wishlist():
     rated, skipped = _rated_keys(db), _skipped(db)
     todo = [h for h in recommend.load_heard(db) if h["state"] in ("repeat", "started") and h["key"] not in rated | skipped]
     todo.sort(key=lambda h: (h["state"] != "repeat", -h["top"][1] if h["state"] == "repeat" else -h["last"]))
-    todo_rows = "".join(_heard_row(h, (by_key.get(h["key"]) or {}).get("cover")) for h in todo[:TODO_SHOWN])
+    todo_rows = "".join(_heard_row(h, (by_key.get(h["key"]) or {}).get("cover"), remove=True) for h in todo[:TODO_SHOWN])
     return _page(db, "/wishlist", "хочу послушать", f"""
 <h2>дослушать ({len(todo)})</h2><div class="m">по скробблам: начала, но меньше {int(recommend.FINISHED * 100)}% треков, или гоняла один трек на репите (сверху); показаны первые {min(TODO_SHOWN, len(todo))}</div>
 <table>{todo_rows}</table>
@@ -329,13 +329,18 @@ def wishlist():
 <table>{_rows(list(rym.values()), mine_keys, "/wishlist")}</table>""")
 
 
-def _heard_row(h, cover=None):
+def _heard_row(h, cover=None, remove=False):
     frac = f"{h['tracks']}/{h['total']}" if h["total"] else str(h["tracks"])
     rep = f" · «{escape(h['top'][0])}» {h['top'][1]}×" if h["top"][1] >= recommend.REPEAT_PLAYS else ""
     img = f'<img src="{escape(cover)}" alt="">' if cover else ""
     return (f'<tr><td>{img}</td><td><span class="t">{escape(h["title"])}</span> — {escape(h["artist"])}'
             f'<div class="m">{frac} тр.{rep} · последний раз {datetime.fromtimestamp(h["last"], timezone.utc):%Y-%m-%d}'
-            f' · {_links(h["artist"], h["title"])}</div></td></tr>')
+            f' · {_links(h["artist"], h["title"])}</div></td>{_remove_btn(h) if remove else ""}</tr>')
+
+
+def _remove_btn(h):
+    qs = urlencode({"key": h["key"], "artist": h["artist"], "title": h["title"], "back": "/wishlist"})
+    return f'<td class="act"><form class="inline" method="post" action="/skip?{escape(qs)}"><button class="small">убрать</button></form></td>'
 
 
 @app.get("/rate", response_class=HTMLResponse)

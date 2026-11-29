@@ -153,8 +153,24 @@ def scrobble_stats(db, seeds: sources.Seeds) -> dict[tuple[str, str], dict]:
     return out
 
 
-def heard_state(n_heard: int, total: int | None, top_plays: int) -> str | None:
+ARTIST_BREADTH = 5  # one track on repeat counts as «дослушать» only if i listen to this artist beyond it
+
+
+def artist_breadth(db, seeds: sources.Seeds) -> dict[str, int]:
+    """artist key → distinct tracks of theirs i scrobbled"""
+    out: dict[str, int] = {}
+    for r in db.execute("select artist, count(distinct track) n from scrobbles group by artist"):
+        k = seeds.alias.get(sources.norm(r[0]), sources.norm(r[0]))
+        out[k] = out.get(k, 0) + r[1]
+    return out
+
+
+def heard_state(n_heard: int, total: int | None, top_plays: int, breadth: int = ARTIST_BREADTH) -> str | None:
+    """finished / started / repeat / None. a single track (a hit like «Tik Tok», a collab single) is not a started album
+    unless it's on repeat, from an artist i otherwise listen to, on a real album (≥4 tracks)"""
     if not n_heard:
+        return None
+    if n_heard == 1 and not (top_plays >= REPEAT_PLAYS and breadth >= ARTIST_BREADTH and (total or 0) >= 4):
         return None
     if total and n_heard / total >= FINISHED or (not total and n_heard >= HEARD_MIN_TRACKS):
         return "finished"
@@ -163,10 +179,12 @@ def heard_state(n_heard: int, total: int | None, top_plays: int) -> str | None:
 
 assert heard_state(9, 12, 3) == "finished" and heard_state(2, 12, 30) == "repeat" and heard_state(3, 12, 2) == "started"
 assert heard_state(0, 12, 0) is None and heard_state(4, None, 1) == "finished"
+assert heard_state(1, 18, 13, breadth=1) is None and heard_state(1, 18, 13, breadth=25) == "repeat" and heard_state(1, 2, 30, breadth=25) is None
+assert heard_state(1, 12, 2, breadth=25) is None
 
 
 def _attach_heard(db, seeds, pool, dz, fm):
-    stats = scrobble_stats(db, seeds)
+    stats, breadth = scrobble_stats(db, seeds), artist_breadth(db, seeds)
     for p in pool:
         st = stats.get((p["artist_key"], norm_title(p["title"]))) or stats.get((sources.norm(p["artist"]), norm_title(p["title"])))
         if not st:
@@ -180,7 +198,7 @@ def _attach_heard(db, seeds, pool, dz, fm):
             tracks = (info.get("tracks") or {}).get("track") or []
             total = len(tracks) if isinstance(tracks, list) else 1
         p.update(heard=len(st["tracks"]), heard_plays=st["plays"], album_tracks=total or None, top_track=st.get("top"),
-                 heard_state=heard_state(len(st["tracks"]), total, st.get("top", ("", 0))[1]))
+                 heard_state=heard_state(len(st["tracks"]), total, st.get("top", ("", 0))[1], breadth.get(p["artist_key"], 0)))
 
 
 def build_pool(db) -> list[dict]:
@@ -339,7 +357,7 @@ def build_heard(db) -> list[dict]:
         k = (seeds.alias.get(a, a), norm_title(r["album"]))
         if k not in rated and not NOT_A_RELEASE.search(r["album"]):
             names.setdefault(k, (r["artist"], r["album"], r["last"]))
-    out = []
+    out, breadth = [], artist_breadth(db, seeds)
     for k, st in scrobble_stats(db, seeds).items():
         if k not in names:
             continue
@@ -352,7 +370,8 @@ def build_heard(db) -> list[dict]:
         if (tracks and total <= 2) or (not tracks and norm_title(top[0]) == norm_title(album)):
             continue  # a single, not an album
         out.append({"key": f"{k[0]}|{k[1]}", "artist": artist, "title": album, "tracks": len(st["tracks"]), "total": total or None,
-                    "plays": st["plays"], "top": top, "last": last, "state": heard_state(len(st["tracks"]), total or None, top[1])})
+                    "plays": st["plays"], "top": top, "last": last,
+                    "state": heard_state(len(st["tracks"]), total or None, top[1], breadth.get(k[0], 0))})
     return sorted(out, key=lambda h: -h["last"])
 
 
