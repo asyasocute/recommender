@@ -19,4 +19,6 @@ dev = [
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+# every test copies data/music.db (~265 MB); don't keep the copies around after the run
+tmp_path_retention_policy = "none"
 filterwarnings = ["ignore::DeprecationWarning"]

@@ -59,7 +59,12 @@ def albums(db, ids: dict[str, str]) -> dict[str, dict]:
 def main():
     db = store.connect()
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    wish = albums(db, WISHLIST)
+    lib = sources.library(db, sources.Seeds(db))
+    rated_by_artist = [(ak, t) for (ak, t), item in lib.items() if item["rating"] is not None]
+    rated_titles = {t for _, t in rated_by_artist if len(t) >= 8}
+    # playlists hold tracks from albums i already rated: those aren't «to listen»
+    wish = {k: a for k, a in albums(db, WISHLIST).items()
+            if not candidates.is_rated(k.split("|", 1)[0], text.norm_title(a["title"]), rated_by_artist, rated_titles)}
     with db:
         db.executemany("insert or ignore into my_wishlist values (?,?,?,?,?,?)",
                        [(k, a["artist"], a["title"], a["cover"], a["url"], now) for k, a in wish.items()])

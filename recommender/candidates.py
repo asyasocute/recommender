@@ -82,6 +82,12 @@ def stature(fm: LastFM, names: list[str]) -> dict[str, float]:
     return {}
 
 
+def is_rated(k: str, t: str, rated_by_artist: list[tuple[str, str]], rated_titles: set[str]) -> bool:
+    """album (artist key, norm title) is one i rated: same artist (incl. prefix aliases) and same title (incl. spelling
+    variants), or a long distinctive title i rated under any artist name"""
+    return t in rated_titles or any(_same_artist(ak, k) and same_title(rt, t) for ak, rt in rated_by_artist)
+
+
 def _same_artist(a: str, b: str) -> bool:
     """artist keys that are one act under rym's and the streaming name («blackkraylilrari» / «blackkray»)"""
     return a == b or min(len(a), len(b)) >= 5 and (a.startswith(b) or b.startswith(a))
@@ -264,6 +270,10 @@ def build_pool(db) -> list[dict]:
     for p in pool:
         if info := rym_info.get(album_key(p["artist_key"], p["title"])):
             p["rym"] = info
+
+    # one last rated check over everything, whatever path an album came in by (my list, spotify playlists, started albums…)
+    rated_by_artist = [(ak, t) for (ak, t), item in lib.items() if item["rating"] is not None]
+    pool[:] = [p for p in pool if not is_rated(p["artist_key"], norm_title(p["title"]), rated_by_artist, rated_titles)]
 
     _attach_heard(db, seeds, pool, dz, fm)
 

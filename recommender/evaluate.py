@@ -88,6 +88,7 @@ def holdout_pools(db, folds=FOLDS, seed=0):
                     db.executemany(f"insert or ignore into {t} values (?, ?, ?)",
                                    tmp.execute(f"select * from {t}").fetchall())
             tmp.close()
+            path.unlink()  # one ~265 MB copy at a time
             yield held, pool
     finally:
         shutil.rmtree(tmpdir)

@@ -4,7 +4,7 @@ import unicodedata
 from difflib import SequenceMatcher
 
 JUNK_TAGS = re.compile(r"^(\d{4}s?|\d0s|seen live|albums? i own|favou?rites?|favou?rite albums?|my .*|best .*|awesome|love|amazing|beautiful|good|"
-                       r"spotify|soundcloud|bandcamp|vinyl|cd|lp|ep|album|mixtape|under \d+ listeners|.*\d+ listeners|"
+                       r"spotify|soundcloud|bandcamp|vinyl|cd|lp|ep|album|mixtape|releases?|under \d+ listeners|.*\d+ listeners|"
                        # insult/troll tags (last.fm users tag what they hate)
                        r"govno|говно|кал|хуйня|shit|crap|trash|garbage|overrated|underrated|cringe|boring|meh|annoying|worst.*|pretentious|"
                        r"fake .*|not .*|.*sucks?|garbage .*|shit .*)$")
