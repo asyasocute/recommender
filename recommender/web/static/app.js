@@ -16,3 +16,17 @@ document.addEventListener('submit', async e => {
   else if (f.dataset.want) { f.action = '/want' + f.dataset.want; b.textContent = 'хочу послушать'; }
   else f.closest('tr').remove();
 });
+
+// knobs apply as soon as they change (no «показать» button)
+const knobs = document.querySelector('form.knobs');
+if (knobs) knobs.addEventListener('change', () => knobs.submit());
+// search box on «хочу послушать»: results from /find as you type
+const find = document.getElementById('find'), found = document.getElementById('found');
+let timer;
+if (find) find.addEventListener('input', () => {
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const r = await fetch('/find?q=' + encodeURIComponent(find.value));
+    found.innerHTML = await r.text();
+  }, 300);
+});

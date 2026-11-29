@@ -50,21 +50,6 @@ def clean_tags(tags: list[tuple[str, int]]) -> dict[str, float]:
 NOT_A_RELEASE = re.compile(r"^(singles?|unreleased|leaks?|untitled)$|\b(leaks|unreleased|archive)\b", re.I)
 
 
-SEPARATOR = re.compile(r"\s+[—–-]\s+")
-
-
-def parse_line(line: str) -> tuple[str, str] | None:
-    """«artist — album» (also – or -); None if there's no separator"""
-    parts = SEPARATOR.split(line.strip(), maxsplit=1)
-    return (parts[0].strip(), parts[1].strip()) if len(parts) == 2 and all(parts) else None
-
-
-assert parse_line("Bladee — Eversince") == ("Bladee", "Eversince") and parse_line("100 gecs - 1000 gecs") == ("100 gecs", "1000 gecs")
-
-
-assert parse_line("just a title") is None and parse_line("Jay-Z — 4:44") == ("Jay-Z", "4:44")
-
-
 assert norm_title("with 2 (hosted by d9lton)") == norm_title("With 2") and norm_title("(What's the Story) Morning Glory?") != ""
 
 

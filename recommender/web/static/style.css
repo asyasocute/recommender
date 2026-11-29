@@ -44,3 +44,5 @@ td.info { position:relative; }
 tr:hover .why { display:block; }
 label.slider { gap:6px; }
 label.slider .end { color:var(--muted); font-size:12px; }
+input.find { width:100%; box-sizing:border-box; font:inherit; padding:6px 8px; margin:8px 0 0; color:var(--fg); background:var(--bg);
+             border:1px solid var(--line); border-radius:3px; }

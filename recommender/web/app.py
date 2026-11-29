@@ -4,15 +4,15 @@ import threading
 import traceback
 from datetime import datetime, timezone
 from html import escape
-from urllib.parse import quote, quote_plus, urlencode
+from urllib.parse import quote, urlencode
 
 from pathlib import Path
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from recommender import candidates, heard, rank, sources, store, sync, text
-from recommender.clients import deezer, lastfm
+from recommender import candidates, heard, rank, rym, sources, store, sync, text
+from recommender.clients import deezer
 
 app = FastAPI()
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
@@ -53,14 +53,22 @@ def _page(db, path, title, body):
 {body}<script src="/static/app.js"></script></body></html>"""
 
 
-def _links(artist, title, deezer_url=None):
-    q = quote_plus(f"{artist} {title}")
-    # not on deezer: point at where off-streaming releases usually live
-    listen = (f'<a href="{escape(deezer_url)}">deezer</a>' if deezer_url else
-              f'<a href="https://soundcloud.com/search/albums?q={q}">soundcloud</a> · <a href="https://www.youtube.com/results?search_query={q}">youtube</a>'
-              f' · <a href="https://bandcamp.com/search?q={q}">bandcamp</a>')
-    return (f'{listen} · <a href="https://rateyourmusic.com/search?searchterm={q}&searchtype=l">rym</a>'
-            f' · <a href="https://www.last.fm/search/albums?q={q}">last.fm</a>')
+LINK_LABELS = (("deezer.com", "deezer"), ("last.fm", "last.fm"), ("rateyourmusic.com", "rym"), ("spotify.com", "spotify"))
+
+
+def _links(*urls) -> str:
+    """only links that open the release itself (user: search links were useless)"""
+    out = []
+    for u in dict.fromkeys(u for u in urls if u):
+        label = next((lab for dom, lab in LINK_LABELS if dom in u), None)
+        if label:
+            out.append(f'<a href="{escape(u)}">{label}</a>')
+    return " · ".join(out)
+
+
+def _item_links(r) -> str:
+    rym_url = (r.get("rym") or {}).get("rym_url")
+    return _links(r.get("deezer_url"), r.get("lastfm_url"), rym_url and rym.BASE + rym_url)
 
 
 def _mine(db) -> set[str]:
@@ -95,8 +103,11 @@ def _why(r):
         if r.get("sources"):
             lines.append("<b>нашли через:</b> " + ", ".join(SOURCE_LABELS.get(x, x) for x in r["sources"]))
     if rym := r.get("rym"):
-        n = f"{rym['ratings']:,}".replace(",", " ")
-        lines.append(f"<b>rym советует:</b> средняя {rym['avg']:.2f} из {n} оценок · {escape(rym['genres'])}")
+        if rym.get("avg"):  # albums from rym's spotify playlists come without rym's numbers
+            n = f"{rym['ratings']:,}".replace(",", " ")
+            lines.append(f"<b>rym советует:</b> средняя {rym['avg']:.2f} из {n} оценок · {escape(rym['genres'] or '')}")
+        else:
+            lines.append("<b>rym советует</b> (из его плейлиста в spotify)")
     if r.get("similar_liked"):
         lines.append(f"<b>по тегам близко к:</b> {_pairs(r['similar_liked'])}")
     if r.get("similar_disliked"):
@@ -126,7 +137,7 @@ def _heard_tag(r) -> str:
     return ""
 
 
-def _rows(recs, mine, back):
+def _rows(recs, mine, back, numbered=True):
     out = []
     for i, r in enumerate(recs, 1):
         key = text.album_key(r["artist_key"], r["title"])
@@ -134,7 +145,8 @@ def _rows(recs, mine, back):
                 '<span class="tag">в вишлисте rym</span>' if r["wishlist"] else "")
         known = '<span class="tag">знакомый артист</span>' if r["known_artist"] else ""
         if rym := r.get("rym"):
-            known += f'<span class="tag">rym советует · {rym["avg"]:.2f}</span>'
+            avg = f" · {rym['avg']:.2f}" if rym.get("avg") else ""
+            known += f'<span class="tag">rym советует{avg}</span>'
         heard = _heard_tag(r)
         via = ", ".join(VIA_LABELS.get(v[0], escape(str(v[0]))) for v in r["via"])
         img = f'<img src="{escape(r["cover"])}" alt="">' if r.get("cover") else ""
@@ -152,10 +164,9 @@ def _rows(recs, mine, back):
         act += f'<form class="inline" method="post" action="/skip?{escape(skip_qs)}"><button class="small">не хочу</button></form>'
         meta = " · ".join(escape(x) for x in (r["year"], r["type"], f"{r['fans']} fans" if r["deezer_url"] else "") if x)
         out.append(
-            f'<tr><td class="n">{r.get("rank", i)}</td><td>{img}</td>'
+            f'<tr><td class="n">{r.get("rank", i) if numbered else ""}</td><td>{img}</td>'
             f'<td class="info"><div><span class="t">{escape(r["title"])}</span> — {escape(r["artist"])}{wish}{known}{heard}</div>'
-            f'<div class="m">{meta}'
-            f' · {_links(r["artist"], r["title"], r["deezer_url"])}</div>'
+            f'<div class="m">{" · ".join(x for x in (meta, _item_links(r)) if x)}</div>'
             f'<div class="via">через: {via}</div>{_why(r)}</td><td class="act">{act}</td></tr>'
         )
     return "".join(out)
@@ -210,7 +221,6 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
   <label><input type="checkbox" name="heard" value="1" {"checked" if show_heard else ""}> показывать уже слушанное</label>
   <label><input type="checkbox" name="nowant" value="1" {"checked" if nowant else ""}> скрыть «хочу послушать»</label>
   <input type="hidden" name="seed" value="{seed}">
-  <button>показать</button>
 </form>
 <div class="bar"><a class="btn" href="{escape(reroll)}" title="заново выбрать {n} из всех хорошо подходящих">перемешать</a></div>
 {empty}{body}
@@ -276,9 +286,10 @@ def _relisten_btn(r, back):
 
 
 def _plain_row(r, note, action, label, back, relisten=False):
+    r = dict(r)
     img = f'<img src="{escape(r["cover"])}" alt="">' if "cover" in r.keys() and r["cover"] else ""
-    return (f'<tr><td>{img}</td><td><div><span class="t">{escape(r["title"])}</span> — {escape(r["artist"])}</div>'
-            f'<div class="m">{note} · {_links(r["artist"], r["title"])}</div></td><td class="act">'
+    return (f'<tr><td class="n"></td><td>{img}</td><td><div><span class="t">{escape(r["title"])}</span> — {escape(r["artist"])}</div>'
+            f'<div class="m">{" · ".join(x for x in (note, _links(r.get("url"))) if x)}</div></td><td class="act">'
             f'{_relisten_btn(r, back) if relisten else ""}'
             f'<form class="inline" method="post" action="{action}?key={quote(r["key"])}&back={back}"><button class="small">{label}</button></form></td></tr>')
 
@@ -286,18 +297,14 @@ def _plain_row(r, note, action, label, back, relisten=False):
 TODO_SHOWN = 100
 
 
-def _added_note(added: str) -> str:
-    return f'<div class="m">{escape(added)}</div>' if added else ""
-
-
 @app.get("/wishlist", response_class=HTMLResponse)
-def wishlist(added: str = ""):
+def wishlist():
     db = store.connect()
     mine = db.execute("select * from my_wishlist order by added_at desc").fetchall()
     scored, by_key = _pool_index(db)
     mine_keys = {r["key"] for r in mine}
     hidden = _skipped(db)
-    rows = [_rows([by_key[r["key"]]], mine_keys, "/wishlist") if r["key"] in by_key else
+    rows = [_rows([by_key[r["key"]]], mine_keys, "/wishlist", numbered=False) if r["key"] in by_key else
             _plain_row(r, f"добавлено {r['added_at'][:10]}", "/unwant", "убрать", "/wishlist") for r in mine]
     rym_n = db.execute("select count(*) from ratings where wishlist = 1 and rating is null").fetchone()[0]
     # best fit first; a collab can sit in the pool under each artist → one row per album key
@@ -313,17 +320,15 @@ def wishlist(added: str = ""):
         if p.get("heard_state") in ("started", "repeat") and k not in rated | skipped:
             started.setdefault(k, p)
     todo = [p for p in started.values() if p["keep"]]  # only the ones the model thinks fit me
-    todo_rows = _rows(todo[:TODO_SHOWN], mine_keys, "/wishlist")
+    todo_rows = _rows(todo[:TODO_SHOWN], mine_keys, "/wishlist", numbered=False)
     return _page(db, "/wishlist", "хочу послушать", f"""
 
 <h2>мой список ({len(mine)})</h2><div class="m">то, что ты отметила «хочу послушать»; эти альбомы остаются и в рекомендациях</div>
-<form method="post" action="/add" class="add">
-  <textarea name="lines" rows="3" placeholder="добавить руками: по строке «артист — альбом» (можно трек, найду его альбом)"></textarea>
-  <button>добавить</button>
-</form>{_added_note(added)}
+<input type="search" id="find" class="find" placeholder="найти альбом или артиста, чтобы добавить" autocomplete="off">
+<table id="found"></table>
 <table>{"".join(rows) or '<tr><td class="m">пусто — жми «хочу послушать» в рекомендациях</td></tr>'}</table>
 <h2>вишлист на rym ({len(rym)} из {rym_n})</h2><div class="m">из последнего экспорта, меняется на самом rym; сверху то, что лучше подходит по вкусу</div>
-<table>{_rows(list(rym.values()), mine_keys, "/wishlist")}</table>
+<table>{_rows(list(rym.values()), mine_keys, "/wishlist", numbered=False)}</table>
 <h2>дослушать ({len(todo)})</h2><div class="m">начала (меньше {int(heard.FINISHED * 100)}% треков по скробблам) и альбом подходит тебе по модели; сверху то, что подходит лучше.
  ещё {len(started) - len(todo)} начатых не подходят — не показаны</div>
 <table>{todo_rows}</table>""")
@@ -333,9 +338,9 @@ def _heard_row(h, cover=None, remove=False, confirm=False):
     frac = f"{h['tracks']}/{h['total']}" if h["total"] else str(h["tracks"])
     rep = f" · «{escape(h['top'][0])}» {h['top'][1]}×" if h["top"][1] >= heard.REPEAT_PLAYS else ""
     img = f'<img src="{escape(cover)}" alt="">' if cover else ""
-    return (f'<tr><td>{img}</td><td><span class="t">{escape(h["title"])}</span> — {escape(h["artist"])}'
+    return (f'<tr><td class="n"></td><td>{img}</td><td><span class="t">{escape(h["title"])}</span> — {escape(h["artist"])}'
             f'<div class="m">{frac} тр.{rep} · последний раз {datetime.fromtimestamp(h["last"], timezone.utc):%Y-%m-%d}'
-            f' · {_links(h["artist"], h["title"])}</div></td>{_remove_btn(h) if remove else _confirm_btns(h) if confirm else ""}</tr>')
+            f'{" · " + _links(h.get("url")) if h.get("url") else ""}</div></td>{_remove_btn(h) if remove else _confirm_btns(h) if confirm else ""}</tr>')
 
 
 def _confirm_btns(h):
@@ -412,28 +417,43 @@ def want(key: str, artist: str, title: str, cover: str = "", url: str = "", back
     return RedirectResponse(_safe_back(back), status_code=303)
 
 
-@app.post("/add")
-async def add(request: Request):
-    """hand-typed «artist — album» lines → my_wishlist (form posted urlencoded; parsed by hand, no multipart dependency)"""
-    from urllib.parse import parse_qs
-    typed = parse_qs((await request.body()).decode()).get("lines", [""])[0]
+@app.get("/find", response_class=HTMLResponse)
+def find(q: str = ""):
+    """search box on «хочу послушать»: my candidate pool first (with the usual buttons and «почему»),
+    then deezer's catalogue for anything else"""
+    q = q.strip()
+    if len(q) < 2:
+        return ""
     db = store.connect()
-    dz, fm, seeds = deezer.Deezer(db), lastfm.LastFM(db), sources.Seeds(db)
-    ok, bad = [], []
-    for line in filter(str.strip, typed.splitlines()):
-        parsed = text.parse_line(line)
-        if not parsed:
-            bad.append(line.strip())
+    mine = _mine(db)
+    words = q.casefold().split()
+    scored, _ = _pool_index(db)
+    hits, keys = [], set()
+    for p in sorted(scored, key=lambda p: -p["score"]):
+        k = text.album_key(p["artist_key"], p["title"])
+        if k not in keys and all(w in f"{p['artist']} {p['title']}".casefold() for w in words):
+            hits.append(p)
+            keys.add(k)
+        if len(hits) == 8:
+            break
+    seeds = sources.Seeds(db)
+    more = []
+    for al in deezer.Deezer(db).get("/search/album", q=q, limit=15).get("data", []):
+        a = sources.norm(al["artist"]["name"])
+        k = text.album_key(seeds.alias.get(a, a), al["title"])
+        if k in keys or al.get("record_type") == "single":
             continue
-        a = candidates.resolve_album(dz, fm, *parsed)
-        k = sources.norm(a["artist"])
-        key = text.album_key(seeds.alias.get(k, k), a["title"])
-        with db:
-            db.execute("insert or ignore into my_wishlist values (?,?,?,?,?,?)",
-                       (key, a["artist"], a["title"], a["cover"], a["url"], datetime.now(timezone.utc).isoformat(timespec="seconds")))
-        ok.append(f"{a['artist']} — {a['title']}" + (f" ({a['found']})" if a["found"] else " (не нашла, добавлено как написано)"))
-    note = (f"добавлено {len(ok)}: " + "; ".join(ok) if ok else "") + (f" · не поняла строки (нужно «артист — альбом»): {'; '.join(bad)}" if bad else "")
-    return RedirectResponse("/wishlist?" + urlencode({"added": note}), status_code=303)
+        keys.add(k)
+        r = {"key": k, "artist": al["artist"]["name"], "title": al["title"], "cover": al.get("cover_medium"), "url": al["link"]}
+        state_ = "✓ в списке" if k in mine else ""
+        qs = escape(urlencode({"key": k, "artist": r["artist"], "title": r["title"], "cover": r["cover"] or "", "url": r["url"], "back": "/wishlist"}))
+        btn = (f'<span class="m">{state_}</span>' if state_ else
+               f'<form class="inline" method="post" action="/want?{qs}" data-want="?{qs}"><button class="small">хочу послушать</button></form>')
+        img = f'<img src="{escape(r["cover"])}" alt="">' if r["cover"] else ""
+        more.append(f'<tr><td class="n"></td><td>{img}</td><td><div><span class="t">{escape(r["title"])}</span> — {escape(r["artist"])}</div>'
+                    f'<div class="m">{escape(al.get("record_type", ""))} · {_links(r["url"])} · нет в кандидатах</div></td><td class="act">{btn}</td></tr>')
+    out = _rows(hits, mine, "/wishlist", numbered=False) + "".join(more)
+    return out or '<tr><td class="m">ничего не нашла</td></tr>'
 
 
 @app.post("/unwant")

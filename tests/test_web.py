@@ -1,21 +1,13 @@
 """every page renders and every button round-trips (hide → shows up in its tab → undo)"""
 import re
-from urllib.parse import urlencode
-
 import pytest
 from fastapi.testclient import TestClient
 
-from recommender import candidates, store
+from recommender import store
 from recommender.web.app import app
 
-POST_FORM = {"content-type": "application/x-www-form-urlencoded"}
-
-
 @pytest.fixture()
-def client(db_copy, monkeypatch):
-    # hand-add must not hit deezer / last.fm in tests
-    monkeypatch.setattr(candidates, "resolve_album", lambda dz, fm, artist, title: {
-        "artist": artist, "title": title, "cover": None, "url": None, "found": None})
+def client(db_copy):
     return TestClient(app)
 
 
@@ -56,12 +48,17 @@ def test_heard_then_relisten(client):
     assert first in client.get("/wishlist").text
 
 
-def test_hand_add(client):
-    r = client.post("/add", content=urlencode({"lines": "Some Artist — Some Album\nno separator here"}), headers=POST_FORM)
-    assert r.status_code == 200
-    assert "Some Album" in r.text and "no separator here" in r.text  # added + reported as not understood
-    key = store.connect().execute("select key from my_wishlist where title = 'Some Album'").fetchone()[0]
-    assert key == "someartist|somealbum"
+def test_search_box(client, monkeypatch):
+    from recommender.clients import deezer
+    monkeypatch.setattr(deezer.Deezer, "get", lambda self, path, **params: {"data": [
+        {"artist": {"name": "Some Artist"}, "title": "Some Album", "cover_medium": None, "link": "https://www.deezer.com/album/1", "record_type": "album"}]})
+    page = client.get("/?n=1&explore=0&seed=1").text
+    title = titles(page)[0]
+    html = client.get("/find", params={"q": title}).text
+    assert title in html and "Some Album" in html  # a pool hit and a deezer-only hit
+    client.post(first_action(html.split("Some Album")[1], "/want"))
+    assert store.connect().execute("select count(*) from my_wishlist where title = 'Some Album'").fetchone()[0] == 1
+    assert client.get("/find", params={"q": "x"}).text == ""
 
 
 def test_foreign_site_cannot_post(client):

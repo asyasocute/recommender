@@ -251,7 +251,7 @@ def build_pool(db) -> list[dict]:
         d = json.loads(r["data"])
         if r["key"] not in in_pool and r["key"] not in rated_keys:
             extra(r["key"].split("|", 1)[0], d["artist"], d["title"], wishlist=False, cover=d.get("cover"), url=d.get("url"), via="rym")
-        rym_info[r["key"]] = {k: d[k] for k in ("avg", "ratings", "genres")}
+        rym_info[r["key"]] = {k: d.get(k) for k in ("avg", "ratings", "genres", "rym_url")}
 
     # albums i started but that aren't candidates yet: add them so the model can say whether they're worth finishing
     heard_list = build_heard(db)
@@ -321,13 +321,18 @@ def resolve_album(dz: Deezer, fm: LastFM, artist: str, title: str) -> dict:
     (→ the album it's on), then last.fm; falls back to the text as typed"""
     want_a, want_t = sources.norm(artist), norm_title(title)
     for al in dz.get("/search/album", q=f"{artist} {title}", limit=10).get("data", []):
+        if al.get("record_type") == "single":
+            continue  # a track's own single; the track search below finds the album it's on
         if sources.norm(al["artist"]["name"]) == want_a and norm_title(al["title"]) == want_t:
             return {"artist": al["artist"]["name"], "title": al["title"], "cover": al.get("cover_medium"), "url": al["link"], "found": "deezer"}
-    for tr in dz.get("/search", q=f"{artist} {title}", limit=10).get("data", []):
-        if sources.norm(tr["artist"]["name"]) == want_a and norm_title(tr["title"]) == want_t:
-            al = tr["album"]
-            return {"artist": tr["artist"]["name"], "title": al["title"], "cover": al.get("cover_medium"),
-                    "url": f"https://www.deezer.com/album/{al['id']}", "found": "deezer (по треку)"}
+    tracks = [tr for tr in dz.get("/search", q=f"{artist} {title}", limit=10).get("data", [])
+              if sources.norm(tr["artist"]["name"]) == want_a and norm_title(tr["title"]) == want_t]
+    # the same track sits on its single and on the album: prefer the release that isn't named after the track
+    tracks.sort(key=lambda tr: norm_title(tr["album"]["title"]) == want_t)
+    for tr in tracks[:1]:
+        al = tr["album"]
+        return {"artist": tr["artist"]["name"], "title": al["title"], "cover": al.get("cover_medium"),
+                "url": f"https://www.deezer.com/album/{al['id']}", "found": "deezer (по треку)"}
     if info := fm.album_info(artist, title):
         return {"artist": info.get("artist") or artist, "title": info.get("name") or title, "cover": lastfm_cover(info),
                 "url": info.get("url"), "found": "last.fm"}
@@ -345,7 +350,7 @@ def resolve_rym_rec(dz: Deezer, fm: LastFM, seeds: sources.Seeds, rec: dict) -> 
             break
     found = found if found and found["found"] else {"artist": rec["artist"], "title": rec["title"], "cover": None, "url": None}
     k = sources.norm(found["artist"])
-    return album_key(seeds.alias.get(k, k), found["title"]), rec | {k2: found[k2] for k2 in ("artist", "title", "cover", "url")}
+    return album_key(seeds.alias.get(k, k), found["title"]), rec | {"rym_url": rec.get("url")} | {k2: found[k2] for k2 in ("artist", "title", "cover", "url")}
 
 
 def save_pool(db, pool):

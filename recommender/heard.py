@@ -95,7 +95,7 @@ def build_heard(db) -> list[dict]:
         cover = lastfm_cover(info)
         if (tracks and total <= 2) or (not tracks and norm_title(top[0]) == norm_title(album)):
             continue  # a single, not an album
-        out.append({"key": f"{k[0]}|{k[1]}", "artist": artist, "title": album, "cover": cover, "tracks": len(st["tracks"]), "total": total or None,
+        out.append({"key": f"{k[0]}|{k[1]}", "artist": artist, "title": album, "cover": cover, "url": info.get("url"), "tracks": len(st["tracks"]), "total": total or None,
                     "plays": st["plays"], "top": top, "last": last,
                     "state": heard_state(len(st["tracks"]), total or None, top[1])})
     return sorted(out, key=lambda h: -h["last"])
