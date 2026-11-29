@@ -174,7 +174,7 @@ def _rows(recs, mine, back, numbered=True):
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 30, seed: int | None = None,
-          show_heard: int = Query(0, alias="heard"), mode: str = "", group: int = 0, nowant: int = 0):
+          show_heard: int = Query(0, alias="heard"), mode: str = "", group: int = 0, nowant: int = 0, onlywish: int = 0):
     explore, niche, n = min(max(explore, 0), 1), min(max(niche, 0), 1), min(max(n, 1), 200)
     if seed is None:  # the seed lives in the url so a page reload shows the same list
         return RedirectResponse(f"/?{urlencode(dict(request.query_params) | {'seed': random.randrange(10**6)})}", status_code=303)
@@ -189,7 +189,10 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     hidden = skipped | (mine if nowant else set())
     pool = [p | ({"wishlist": True} if k in mine else {}) | ({"heard_state": None, "heard": 0} if k in unheard else {})
             for p in pool if (k := text.album_key(p["artist_key"], p["title"])) not in hidden]
-    ranked = rank.rank(pool, explore, niche, len(pool), seed, hide_heard=not show_heard, min_tau=REROLL_TAU) if pool else []
+    if onlywish:  # what to play next out of my own lists (mine + rym wishlist)
+        pool = [p for p in pool if p["wishlist"]]
+    ranked = rank.rank(pool, explore, niche, len(pool), seed, hide_heard=not show_heard, min_tau=REROLL_TAU,
+                       exempt_wishlist=not onlywish) if pool else []
     modes = sorted({(p.get("mode_affinity") or 0, p["mode"]) for p in pool if p.get("mode")}, reverse=True)
     items = [r | {"rank": i} for i, r in enumerate((r for r in ranked if not mode or r.get("mode") == mode), 1)][:n]
     reroll = "/?" + urlencode({k: v for k, v in request.query_params.items() if k != "page"} | {"seed": random.randrange(10**6)})
@@ -219,6 +222,7 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
   <label>вкус <select name="mode"><option value="">все</option>{opts}</select></label>
   <label><input type="checkbox" name="group" value="1" {"checked" if group else ""}> по группам</label>
   <label><input type="checkbox" name="heard" value="1" {"checked" if show_heard else ""}> показывать уже слушанное</label>
+  <label><input type="checkbox" name="onlywish" value="1" {"checked" if onlywish else ""}> только из вишлиста</label>
   <label><input type="checkbox" name="nowant" value="1" {"checked" if nowant else ""}> скрыть «хочу послушать»</label>
   <input type="hidden" name="seed" value="{seed}">
 </form>
@@ -300,8 +304,10 @@ TODO_SHOWN = 100
 @app.get("/wishlist", response_class=HTMLResponse)
 def wishlist():
     db = store.connect()
-    mine = db.execute("select * from my_wishlist order by added_at desc").fetchall()
     scored, by_key = _pool_index(db)
+    # best fit first; albums the pool doesn't have (yet) at the end, newest first
+    mine = sorted(db.execute("select * from my_wishlist order by added_at desc").fetchall(),
+                  key=lambda r: -by_key[r["key"]]["score"] if r["key"] in by_key else 9)
     mine_keys = {r["key"] for r in mine}
     hidden = _skipped(db)
     rows = [_rows([by_key[r["key"]]], mine_keys, "/wishlist", numbered=False) if r["key"] in by_key else
@@ -323,7 +329,7 @@ def wishlist():
     todo_rows = _rows(todo[:TODO_SHOWN], mine_keys, "/wishlist", numbered=False)
     return _page(db, "/wishlist", "хочу послушать", f"""
 
-<h2>мой список ({len(mine)})</h2><div class="m">то, что ты отметила «хочу послушать»; эти альбомы остаются и в рекомендациях</div>
+<h2>мой список ({len(mine)})</h2><div class="m">сверху то, что лучше подходит по вкусу; выбрать, что слушать сейчас, — галочка «только из вишлиста» в рекомендациях</div>
 <input type="search" id="find" class="find" placeholder="найти альбом или артиста, чтобы добавить" autocomplete="off">
 <table id="found"></table>
 <table>{"".join(rows) or '<tr><td class="m">пусто — жми «хочу послушать» в рекомендациях</td></tr>'}</table>

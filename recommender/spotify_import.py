@@ -24,8 +24,11 @@ RYM = {"6XoCTVACPOxqoMF5uhH8yQ": "Sonemic Recommends", "78kFOYVJ4sQtrakGsf6Lb5":
 EMBED_LIMIT = 100
 
 
-def playlist_tracks(db, playlist_id: str) -> list[tuple[str, str]]:
-    """(first artist, track title) of a public playlist; cached a day (she edits these)"""
+def playlist_tracks(db, playlist_id: str) -> list[tuple[str, str, str | None]]:
+    """(first artist, track title, album or None) of a public playlist. a full copy saved from her browser
+    (api_cache «spotify:full:<id>», playlists over 100 tracks) wins over the 100-track embed (cached a day)"""
+    if full := store.cached(db, "api_cache", f"spotify:full:{playlist_id}"):
+        return [(t["artists"][0], t["title"], t.get("album")) for t in full if t.get("artists")]
     key = f"spotify:embed:{playlist_id}"
     if (hit := store.cached(db, "api_cache", key, 1)) is None:
         r = httpx.get(f"https://open.spotify.com/embed/playlist/{playlist_id}", headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
@@ -36,7 +39,7 @@ def playlist_tracks(db, playlist_id: str) -> list[tuple[str, str]]:
         with db:
             db.execute("insert or replace into api_cache values (?,?,?)",
                        (key, json.dumps(hit, ensure_ascii=False), datetime.now(timezone.utc).isoformat(timespec="seconds")))
-    return [(t["artists"].replace("\xa0", " ").split(",")[0].strip(), t["title"]) for t in hit]
+    return [(t["artists"].replace("\xa0", " ").split(",")[0].strip(), t["title"], None) for t in hit]
 
 
 def albums(db, ids: dict[str, str]) -> dict[str, dict]:
@@ -45,14 +48,14 @@ def albums(db, ids: dict[str, str]) -> dict[str, dict]:
     out, capped = {}, []
     for pid, name in ids.items():
         tracks = playlist_tracks(db, pid)
-        if len(tracks) >= EMBED_LIMIT:
+        if len(tracks) == EMBED_LIMIT:
             capped.append(name)
-        for artist, title in tracks:
-            a = candidates.resolve_album(dz, fm, artist, title)
+        for artist, title, album in tracks:
+            a = candidates.resolve_album(dz, fm, artist, album or title)  # the album name when we have it
             k = sources.norm(a["artist"])
             out.setdefault(text.album_key(seeds.alias.get(k, k), a["title"]), a | {"playlist": name})
     if capped:
-        print("only the first 100 tracks of:", ", ".join(capped))
+        print("only the first 100 tracks of:", ", ".join(capped), "(save a full copy from the browser, see NOTES.md)")
     return out
 
 

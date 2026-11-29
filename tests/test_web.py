@@ -65,3 +65,8 @@ def test_foreign_site_cannot_post(client):
     assert client.post("/skip?key=x&artist=a&title=t", headers={"origin": "https://evil.example"}).status_code == 403
     assert client.post("/skip?key=x&artist=a&title=t&back=/%5Cevil.example", follow_redirects=False).headers["location"] == "/"
 
+
+
+def test_only_wishlist(client):
+    page = client.get("/?seed=1&onlywish=1&n=30").text
+    assert page.count('class="tag">в моём списке') + page.count('class="tag">в вишлисте rym') == len(titles(page)) > 0

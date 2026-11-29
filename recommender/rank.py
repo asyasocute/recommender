@@ -71,12 +71,15 @@ def _finished(p) -> bool:
     return p.get("heard_state") == "finished" if "heard_state" in p else p.get("heard", 0) >= HEARD_MIN_TRACKS
 
 
-def rank(pool: list[dict], explore=0.5, niche=0.5, n=30, rng_seed=None, hide_heard=True, min_tau=0.0) -> list[dict]:
+def rank(pool: list[dict], explore=0.5, niche=0.5, n=30, rng_seed=None, hide_heard=True, min_tau=0.0,
+         exempt_wishlist=True) -> list[dict]:
+    """exempt_wishlist: wishlist albums skip the fit floor and the one-album-per-artist rule (so they stay in the
+    general recs); off when ranking the wishlist alone, where the floor and the per-artist rule pick the best of it"""
     if not pool:
         return []
     f = features(pool, explore, niche)
     score = f["score"]
-    keep = f["keep"] | np.array([bool(p["wishlist"]) for p in pool])  # wishlists never fall under the fit floor
+    keep = f["keep"] | np.array([bool(p["wishlist"]) and exempt_wishlist for p in pool])
     rng = random.Random(rng_seed)
     tau = max(0.15 * explore, min_tau)
     noisy = score + np.array([-tau * math.log(-math.log(rng.random() or 1e-12)) for _ in pool])  # gumbel-top-k
@@ -86,7 +89,7 @@ def rank(pool: list[dict], explore=0.5, niche=0.5, n=30, rng_seed=None, hide_hea
         p = pool[i]
         if hide_heard and _finished(p) and not p["wishlist"]:
             continue
-        if p["artist_key"] in seen_artists and not p["wishlist"]:
+        if p["artist_key"] in seen_artists and not (p["wishlist"] and exempt_wishlist):
             continue
         seen_artists.add(p["artist_key"])
         out.append(p | {k: round(float(f[k][i]), 3) for k in ("fit", "novelty", "obscurity", "stature", "score")})
