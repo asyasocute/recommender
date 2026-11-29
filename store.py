@@ -64,6 +64,11 @@ create table if not exists my_heard (
     title text not null,
     added_at text not null
 );
+-- albums the recs page showed (for the feedback metric: what share of shown albums got «хочу» / «не хочу» / «слушала»)
+create table if not exists shown (
+    key text not null,
+    shown_at text not null
+);
 -- "not heard": overrides scrobble-based heard detection (scrobbles were wrong)
 create table if not exists my_unheard (
     key text primary key,

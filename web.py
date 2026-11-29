@@ -222,7 +222,7 @@ def _rows(recs, mine, back):
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 30, seed: int | None = None,
-          heard: int = 0, mode: str = "", group: int = 0):
+          heard: int = 0, mode: str = "", group: int = 0, nowant: int = 0):
     explore, niche, n = min(max(explore, 0), 1), min(max(niche, 0), 1), min(max(n, 1), 200)
     if seed is None:  # the seed lives in the url so a page reload shows the same list
         return RedirectResponse(f"/?{urlencode(dict(request.query_params) | {'seed': random.randrange(10**6)})}", status_code=303)
@@ -234,8 +234,9 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     skipped = _skipped(db)
     # my «хочу послушать» list behaves like the rym wishlist: stays in recs, exempt from the fit floor and per-artist cap
     unheard = _unheard(db)
+    hidden = skipped | (mine if nowant else set())
     pool = [p | ({"wishlist": True} if k in mine else {}) | ({"heard_state": None, "heard": 0} if k in unheard else {})
-            for p in pool if (k := recommend.album_key(p["artist_key"], p["title"])) not in skipped]
+            for p in pool if (k := recommend.album_key(p["artist_key"], p["title"])) not in hidden]
     ranked = recommend.rank(pool, explore, niche, len(pool), seed, hide_heard=not heard, min_tau=REROLL_TAU) if pool else []
     modes = sorted({(p.get("mode_affinity") or 0, p["mode"]) for p in pool if p.get("mode")}, reverse=True)
     items = [r | {"rank": i} for i, r in enumerate((r for r in ranked if not mode or r.get("mode") == mode), 1)][:n]
@@ -250,6 +251,9 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
                 body += f'<h2>{title} <span class="m">· {len(part)} · твоё отношение {aff:+.2f}</span></h2><table>{_rows(part, mine, back)}</table>'
     else:
         body = f"<table>{_rows(items, mine, back)}</table>"
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with db:
+        db.executemany("insert into shown values (?,?)", [(recommend.album_key(r["artist_key"], r["title"]), now) for r in items])
     opts = "".join(f'<option value="{escape(m)}" {"selected" if m == mode else ""}>{escape(m)} ({aff:+.2f})</option>' for aff, m in modes)
     status = "обновляется… (страница обновится сама)" if state["busy"] else escape(state["log"])
     empty = "" if pool else "<p>пула кандидатов нет — нажми «обновить».</p>"
@@ -261,6 +265,7 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
   <label>вкус <select name="mode"><option value="">все</option>{opts}</select></label>
   <label><input type="checkbox" name="group" value="1" {"checked" if group else ""}> по группам</label>
   <label><input type="checkbox" name="heard" value="1" {"checked" if heard else ""}> показывать уже слушанное</label>
+  <label><input type="checkbox" name="nowant" value="1" {"checked" if nowant else ""}> скрыть «хочу послушать»</label>
   <input type="hidden" name="seed" value="{seed}">
   <button>показать</button>
 </form>
@@ -268,7 +273,26 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
 {empty}{body}
 <div class="bar foot"><form method="post" action="/sync" class="inline"><button>обновить данные</button></form>
   <span class="hint">свежий экспорт rym из ~/Downloads + новые скробблы с last.fm → пересобрать кандидатов (несколько минут). {status}</span></div>
-<div class="fresh">{_freshness(db)}</div>""")
+<div class="fresh">{_freshness(db)}</div>
+<div class="fresh">{_feedback(db)}</div>""")
+
+
+def _feedback(db, days=30) -> str:
+    """of the albums the recs page showed in the last `days`, how many i then marked. the honest quality number:
+    the offline eval only measures re-finding albums i already found myself"""
+    row = db.execute(f"""
+        with s as (select distinct key from shown where shown_at >= datetime('now', '-{days} days'))
+        select count(*),
+               sum(key in (select key from my_wishlist)), sum(key in (select key from my_heard)), sum(key in (select key from my_skip))
+        from s""").fetchone()
+    n, want, heard, skip = (x or 0 for x in row)
+    if not n:
+        return ""
+    pct = lambda x: f"{100 * x / n:.0f}%"
+    marked = want + heard + skip
+    hit = f" · из отмеченных «не хочу» {100 * skip / marked:.0f}%" if marked else ""
+    return (f"за {days} дней показано {n} альбомов: хочу {want} ({pct(want)}), слушала {heard} ({pct(heard)}), "
+            f"не хочу {skip} ({pct(skip)}){hit}")
 
 
 def _freshness(db) -> str:

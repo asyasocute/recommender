@@ -27,6 +27,9 @@ from lastfm import LastFM
 from listenbrainz import listenbrainz_similar
 
 N_NEW_ARTISTS = 400
+# a known artist reached only through similarity (not in my top seeds) is a weak signal; album eval 2026-11-29:
+# 1.0 → top100 0.28/0.25, 0.3 → 0.31/0.29 (explore 0/0.5), in_pool 0.61 either way
+KNOWN_VIA_SIMILAR = 0.3
 N_KNOWN_ARTISTS = 300
 ALBUMS_PER_ARTIST = 5
 N_MODES = 12
@@ -202,7 +205,8 @@ def build_pool(db) -> list[dict]:
     # my top seeds, and used to fall through both (mbv, daft punk, sade, yung lean in the album eval). only disliked ones go
     new = sorted(((k, c) for k, c in fused.items() if seeds.weight.get(k, 0.0) >= 0 and not NOT_AN_ARTIST.search(c["name"])),
                  key=lambda kv: -kv[1]["score"])[:N_NEW_ARTISTS]
-    artists = {k: {"name": c["name"], "artist_score": c["score"], "via": _dedupe_via(c["via"])[:3], "known": k in known,
+    artists = {k: {"name": c["name"], "artist_score": c["score"] * (KNOWN_VIA_SIMILAR if k in known else 1.0),
+                   "via": _dedupe_via(c["via"])[:3], "known": k in known,
                    "queries": list(dict.fromkeys(seeds.query_names.get(k, []) + [c["name"]])), "sources": c["sources"]} for k, c in new}
     top_rrf = new[0][1]["score"] if new else 1.0
     for rank, (k, w) in enumerate(seeds.top(N_KNOWN_ARTISTS)):
