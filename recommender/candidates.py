@@ -1,0 +1,301 @@
+"""candidate pool: fused similar-artist sources + my known / wishlist artists → deezer albums → last.fm tags →
+tf-idf taste profile, stature, heard states, nmf taste modes and «почему» data. slow the first time (api calls),
+cached afterwards. ranking lives in rank.py.
+
+uv run python -m recommender.candidates [--rebuild] [--explore 0.7 --niche 0.5 -n 30]
+"""
+import argparse
+import json
+import math
+from datetime import datetime, timezone
+
+import numpy as np
+from sklearn.decomposition import NMF
+from sklearn.feature_extraction import DictVectorizer
+from sklearn.feature_extraction.text import TfidfTransformer
+from sklearn.preprocessing import normalize
+
+from recommender import sources, store
+from recommender.clients.deezer import Deezer, deezer_similar
+from recommender.clients.lastfm import LastFM
+from recommender.clients.listenbrainz import listenbrainz_similar
+from recommender.heard import _attach_heard, build_heard, save_heard, scrobbled_albums
+from recommender.rank import rank
+from recommender.sources import library, unique
+from recommender.text import NOT_AN_ALBUM, NOT_AN_ARTIST, album_key, clean_tags, norm_title
+
+N_NEW_ARTISTS = 400
+
+
+# a known artist reached only through similarity (not in my top seeds) is a weak signal; album eval 2026-11-29:
+# 1.0 → top100 0.28/0.25, 0.3 → 0.31/0.29 (explore 0/0.5), in_pool 0.61 either way
+KNOWN_VIA_SIMILAR = 0.3
+
+
+N_KNOWN_ARTISTS = 300
+
+
+ALBUMS_PER_ARTIST = 5
+
+
+N_MODES = 12
+
+
+# artist-level eval 2026-11-29: adding scrobble_collabs at 0.7 → recall@50/100/200 0.35/0.42/0.47 → 0.38/0.44/0.51, @25 same
+# + listenbrainz lb-radio at 1.0 → 0.339/0.432/0.508/0.542. genius graph at 0.35 hurts @25 (mainstream producers) → not in yet
+CANDIDATE_SOURCES = (sources.lastfm_similar, deezer_similar, sources.scrobble_collabs, listenbrainz_similar)
+
+
+SOURCE_WEIGHTS = (1.0, 1.0, 0.7, 1.0)
+
+
+def album_tags(fm: LastFM, artist_names: list[str], title: str) -> dict[str, float]:
+    for name in dict.fromkeys(artist_names):
+        if tags := clean_tags(fm.album_tags(name, title)):
+            return tags
+    for name in dict.fromkeys(artist_names):
+        if tags := clean_tags(fm.artist_tags(name)):
+            return {t: 0.5 * v for t, v in tags.items()}  # artist-level fallback counts for less
+    return {}
+
+
+def stature(fm: LastFM, names: list[str]) -> dict[str, float]:
+    """norm_title → how big this release is within the artist's own discography, 0..1 on a log scale.
+    1 = the artist's most played release on last.fm, 0.5 = a tenth of it, 0 = a hundredth or less.
+    tells a main album from early/filler releases, which deezer fans alone don't"""
+    for name in dict.fromkeys(names):
+        if top := fm.top_albums(name):
+            plays: dict[str, int] = {}
+            for title, n in top:
+                t = norm_title(title)
+                plays[t] = max(plays.get(t, 0), n)
+            peak = max(plays.values()) or 1
+            return {t: min(max(1 + math.log10(max(n, 1) / peak) / 2, 0.0), 1.0) for t, n in plays.items()}
+    return {}
+
+
+def _dedupe_via(via):
+    """fused sources each list the same seed; keep its first (strongest) entry"""
+    seen, out = set(), []
+    for name, w in via:
+        if sources.norm(name) not in seen:
+            seen.add(sources.norm(name))
+            out.append((name, w))
+    return out
+
+
+def build_pool(db) -> list[dict]:
+    seeds = sources.Seeds(db)
+    fm, dz = LastFM(db), Deezer(db)
+    lib = library(db, seeds)
+    known = seeds.known()
+    heard = scrobbled_albums(db, seeds)
+
+    fused = sources.fuse(*CANDIDATE_SOURCES, weights=SOURCE_WEIGHTS)(db, seeds)
+    # similar artists from every source, known ones included: an artist i've heard a little of is neither "new" nor among
+    # my top seeds, and used to fall through both (mbv, daft punk, sade, yung lean in the album eval). only disliked ones go
+    new = sorted(((k, c) for k, c in fused.items() if seeds.weight.get(k, 0.0) >= 0 and not NOT_AN_ARTIST.search(c["name"])),
+                 key=lambda kv: -kv[1]["score"])[:N_NEW_ARTISTS]
+    artists = {k: {"name": c["name"], "artist_score": c["score"] * (KNOWN_VIA_SIMILAR if k in known else 1.0),
+                   "via": _dedupe_via(c["via"])[:3], "known": k in known,
+                   "queries": list(dict.fromkeys(seeds.query_names.get(k, []) + [c["name"]])), "sources": c["sources"]} for k, c in new}
+    top_rrf = new[0][1]["score"] if new else 1.0
+    for i, (k, w) in enumerate(seeds.top(N_KNOWN_ARTISTS)):
+        artists[k] = {"name": seeds.name[k], "artist_score": top_rrf / (1 + i * 0.05), "via": [("you", round(w, 2))],
+                      "known": True, "queries": list(dict.fromkeys(seeds.query_names[k]))}
+    for (k, _), item in lib.items():
+        if item["wishlist"] and item["rating"] is None and k not in artists:
+            artists[k] = {"name": item["queries"][0], "artist_score": 0.0, "via": [("wishlist", 0)], "known": True, "queries": item["queries"]}
+
+    pool, seen_ids = [], set()  # collabs show up under every participating artist
+    for i, (k, a) in enumerate(artists.items()):
+        d = dz.find_artist(a["queries"])
+        if not d:
+            continue
+        best: dict[str, dict] = {}
+        for al in dz.albums(d["id"]):
+            if al.get("record_type") not in ("album", "ep") or NOT_AN_ALBUM.search(al["title"]) or al["id"] in seen_ids:
+                continue
+            t = norm_title(al["title"])
+            if t not in best or al["fans"] > best[t]["fans"]:
+                best[t] = al
+        mine = {t for (ak, t) in lib if ak == k}
+        st = stature(fm, a["queries"] + [d["name"]])
+        picks = []
+        for t, al in sorted(best.items(), key=lambda kv: -kv[1]["fans"]):
+            lib_item = lib.get((k, t))
+            if lib_item and lib_item["rating"] is not None:
+                continue  # already rated
+            if lib_item is None and t in mine:
+                continue
+            picks.append((t, al, bool(lib_item and lib_item["wishlist"])))
+        # wishlist albums always make it in; others capped per artist
+        picks = [p for p in picks if p[2]] + [p for p in picks if not p[2]][:ALBUMS_PER_ARTIST]
+        for t, al, wish in picks:
+            seen_ids.add(al["id"])
+            pool.append({
+                "artist_key": k, "artist": d["name"], "title": al["title"], "year": (al.get("release_date") or "")[:4],
+                "type": al["record_type"], "fans": al["fans"], "deezer_url": al["link"], "cover": al.get("cover_medium"),
+                "wishlist": wish, "known_artist": a["known"], "artist_score": a["artist_score"], "via": a["via"], "sources": a.get("sources", []),
+                "tags": album_tags(fm, a["queries"] + [d["name"]], al["title"]),
+                "stature": st.get(t, 0.0 if st else None),  # missing from a known discography = minor release
+                "heard": heard.get((k, t), 0) or heard.get((sources.norm(d["name"]), t), 0),
+            })
+        if i % 25 == 0:
+            print(f"artists {i}/{len(artists)}, albums {len(pool)}", flush=True)
+
+    # rym wishlist albums deezer doesn't have: still in the pool (wishlist stays in recs), cover/tags from last.fm
+    in_pool = {album_key(p["artist_key"], p["title"]) for p in pool}
+    # artist aliases differ between rym and deezer (Lazygod = Cartier God): a wishlist title already in the pool counts too
+    wish_titles = {norm_title(p["title"]) for p in pool if p["wishlist"]}
+    for item in unique(lib):
+        if not item["wishlist"] or item["rating"] is not None or not item["title"]:
+            continue
+        k = seeds.alias.get(sources.norm(item["queries"][0]), sources.norm(item["queries"][0]))
+        if album_key(k, item["title"]) in in_pool or norm_title(item["title"]) in wish_titles:
+            continue
+        info = next((i for q in item["queries"] if (i := fm.album_info(q, item["title"]))), {})
+        cover = next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)
+        pool.append({
+            "artist_key": k, "artist": info.get("artist") or item["queries"][0], "title": item["title"], "year": "", "type": "album",
+            "fans": 0, "deezer_url": None, "lastfm_url": info.get("url"), "cover": cover, "wishlist": True, "known_artist": k in known,
+            "artist_score": artists.get(k, {}).get("artist_score", 0.0), "via": [("wishlist", 0)], "sources": [],
+            "tags": album_tags(fm, item["queries"], item["title"]), "stature": None, "heard": heard.get((k, norm_title(item["title"])), 0),
+        })
+
+    # my «хочу послушать» list (saved on the site) must survive rebuilds even if its artist drops out of the candidates
+    in_pool = {album_key(p["artist_key"], p["title"]) for p in pool}
+    for r in db.execute("select * from my_wishlist"):
+        if r["key"] in in_pool:
+            continue
+        k = r["key"].split("|", 1)[0]
+        pool.append({
+            "artist_key": k, "artist": r["artist"], "title": r["title"], "year": "", "type": "album", "fans": 0,
+            "deezer_url": r["url"] if r["url"] and "deezer" in r["url"] else None, "lastfm_url": None, "cover": r["cover"],
+            "wishlist": True, "known_artist": k in known, "artist_score": artists.get(k, {}).get("artist_score", 0.0),
+            "via": [("wishlist", 0)], "sources": [], "tags": album_tags(fm, [r["artist"]], r["title"]), "stature": None,
+            "heard": heard.get((k, norm_title(r["title"])), 0),
+        })
+
+    # albums i started but that aren't candidates yet: add them so the model can say whether they're worth finishing
+    in_pool = {album_key(p["artist_key"], p["title"]) for p in pool}
+    for h in build_heard(db):
+        if h["state"] not in ("started", "repeat") or h["key"] in in_pool:
+            continue
+        k = h["key"].split("|", 1)[0]
+        info = fm.album_info(h["artist"], h["title"])
+        cover = next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)
+        a = artists.get(k)
+        pool.append({
+            "artist_key": k, "artist": h["artist"], "title": h["title"], "year": "", "type": "album", "fans": 0,
+            "deezer_url": None, "lastfm_url": info.get("url"), "cover": cover, "wishlist": False, "known_artist": True,
+            "artist_score": a["artist_score"] if a else 0.0, "via": [("you", 0)], "sources": [],
+            "tags": album_tags(fm, [h["artist"]], h["title"]), "stature": stature(fm, [h["artist"]]).get(norm_title(h["title"])),
+        })
+        in_pool.add(h["key"])
+
+    _attach_heard(db, seeds, pool, dz, fm)
+
+    # my tag profile: rated albums weighted by (rating - mean)
+    rated = [(item, album_tags(fm, item["queries"], item["title"])) for item in unique(lib) if item["rating"] is not None and item["title"]]
+    dv = DictVectorizer()
+    X = dv.fit_transform([t for _, t in rated] + [p["tags"] for p in pool])
+    X = normalize(TfidfTransformer().fit_transform(X))
+    Xr, Xp = X[: len(rated)], X[len(rated):]
+    w = np.array([seeds.rating_weight(item["rating"], item["artist_key"]) for item, _ in rated])
+    pos = normalize(np.asarray(Xr.T @ np.clip(w, 0, None)).reshape(1, -1))
+    neg = normalize(np.asarray(Xr.T @ np.clip(-w, 0, None)).reshape(1, -1))
+    liked = Xr[w > 0]
+    tag_fit = (Xp @ pos.T).ravel() - 0.5 * (Xp @ neg.T).ravel()
+    closest = (Xp @ liked.T).max(axis=1).toarray().ravel() if liked.shape[0] else np.zeros(len(pool))
+    for p, f, c in zip(pool, tag_fit, closest):
+        p["tag_fit"] = float(f) if p["tags"] else None
+        p["closest_liked"] = float(c)
+
+    # «почему» card: my rated albums most similar by tags, my ratings of this artist, the album's main tags
+    sims = (Xp @ Xr.T).toarray()
+    by_artist: dict[str, list] = {}
+    for (ak, _), item in lib.items():
+        if item["rating"] is not None and item["title"]:
+            by_artist.setdefault(ak, {})[id(item)] = (item["title"], item["rating"])
+    ratings = np.array([item["rating"] for item, _ in rated])
+
+    def nearest(row, mask, k, floor):
+        return [(rated[j][0]["title"], rated[j][0]["queries"][0], rated[j][0]["rating"], round(float(row[j]), 2))
+                for j in np.argsort(-np.where(mask, row, -1))[:k] if mask[j] and row[j] > floor]
+
+    for p, row in zip(pool, sims):
+        p["similar_liked"] = nearest(row, ratings >= 4.0, 3, 0.2)
+        p["similar_disliked"] = nearest(row, ratings <= 2.5, 1, 0.4)
+        p["artist_ratings"] = sorted(by_artist.get(p["artist_key"], {}).values(), key=lambda x: -x[1])
+        p["top_tags"] = [t for t, _ in sorted(p["tags"].items(), key=lambda kv: -kv[1])[:6]]
+
+    # taste modes for grouping the output: nmf over the same tag space; a mode's label is its top tags,
+    # its affinity is the rating-weighted mean of my albums in it (not used for ranking)
+    nmf = NMF(N_MODES, init="nndsvda", max_iter=500, random_state=0)
+    W = nmf.fit_transform(X)
+    names = dv.get_feature_names_out()
+    labels = [", ".join(names[np.argsort(-c)[:4]]) for c in nmf.components_]
+    Wr = W[: len(rated)]
+    aff = (Wr * w[:, None]).sum(0) / (Wr.sum(0) + 1e-9)
+    for p, row in zip(pool, W[len(rated):]):
+        m = int(row.argmax()) if row.sum() > 0 else None
+        p["mode"] = labels[m] if m is not None else None
+        p["mode_affinity"] = round(float(aff[m]), 3) if m is not None else None
+    return pool
+
+
+def resolve_album(dz: Deezer, fm: LastFM, artist: str, title: str) -> dict:
+    """a hand-typed «artist — album or track» → album info for my_wishlist. tries a deezer album, then a deezer track
+    (→ the album it's on), then last.fm; falls back to the text as typed"""
+    want_a, want_t = sources.norm(artist), norm_title(title)
+    for al in dz.get("/search/album", q=f"{artist} {title}", limit=10).get("data", []):
+        if sources.norm(al["artist"]["name"]) == want_a and norm_title(al["title"]) == want_t:
+            return {"artist": al["artist"]["name"], "title": al["title"], "cover": al.get("cover_medium"), "url": al["link"], "found": "deezer"}
+    for tr in dz.get("/search", q=f"{artist} {title}", limit=10).get("data", []):
+        if sources.norm(tr["artist"]["name"]) == want_a and norm_title(tr["title"]) == want_t:
+            al = tr["album"]
+            return {"artist": tr["artist"]["name"], "title": al["title"], "cover": al.get("cover_medium"),
+                    "url": f"https://www.deezer.com/album/{al['id']}", "found": "deezer (по треку)"}
+    if info := fm.album_info(artist, title):
+        cover = next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)
+        return {"artist": info.get("artist") or artist, "title": info.get("name") or title, "cover": cover, "url": info.get("url"), "found": "last.fm"}
+    return {"artist": artist, "title": title, "cover": None, "url": None, "found": None}
+
+
+def save_pool(db, pool):
+    with db:
+        db.execute("create table if not exists pool (built_at text, data json)")
+        db.execute("delete from pool")
+        db.execute("insert into pool values (?,?)", (datetime.now(timezone.utc).isoformat(timespec="seconds"), json.dumps(pool, ensure_ascii=False)))
+
+
+def load_pool(db) -> list[dict] | None:
+    try:
+        row = db.execute("select data from pool").fetchone()
+    except Exception:
+        return None
+    return json.loads(row[0]) if row else None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--explore", type=float, default=0.5)
+    ap.add_argument("--niche", type=float, default=0.5)
+    ap.add_argument("-n", type=int, default=30)
+    ap.add_argument("--rebuild", action="store_true")
+    a = ap.parse_args()
+    db = store.connect()
+    pool = None if a.rebuild else load_pool(db)
+    if pool is None:
+        pool = build_pool(db)
+        save_pool(db, pool)
+        save_heard(db, build_heard(db))
+    for r in rank(pool, a.explore, a.niche, a.n):
+        mark = " [в вишлисте]" if r["wishlist"] else ""
+        via = ", ".join(v[0] for v in r["via"])
+        print(f"{r['score']:5.2f}  {r['artist']} — {r['title']} ({r['year']}, {r['type']}, {r['fans']} fans){mark}  ← {via}")
+
+
+if __name__ == "__main__":
+    main()

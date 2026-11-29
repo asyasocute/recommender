@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from sources import Seeds, norm
+from recommender.sources import Seeds, norm
 
 LB = "https://api.listenbrainz.org/1"
 MB = "https://musicbrainz.org/ws/2"
@@ -102,7 +102,7 @@ def listenbrainz_similar(db, seeds: Seeds, n_pos=N_SEEDS) -> dict:
 
 
 if __name__ == "__main__":
-    import store
+    from recommender import store
     db = store.connect()
     s = Seeds(db)
     known = s.known()

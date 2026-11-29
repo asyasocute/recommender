@@ -4,10 +4,11 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
-from lastfm import env
+from recommender.clients.lastfm import env
+from recommender.paths import CACHE as CACHE_ROOT
 
 USER = env().get("RYM_USER", "")  # rym username, from .env
-CACHE = Path(__file__).parent / "cache" / "html"
+CACHE = CACHE_ROOT / "html"
 
 
 def cache_path(url: str) -> Path:

@@ -6,7 +6,8 @@ import time
 import unicodedata
 from collections import defaultdict
 
-from lastfm import LastFM
+from recommender.clients.lastfm import LastFM
+from recommender.text import norm_title
 
 SCROBBLE_WEIGHT = 0.3
 HALF_LIFE_DAYS = 180
@@ -77,6 +78,25 @@ class Seeds:
     def top(self, n: int, positive=True):
         items = [(k, w) for k, w in self.weight.items() if (w > 0) == positive]
         return sorted(items, key=lambda kv: -abs(kv[1]))[:n]
+
+
+def library(db, seeds: Seeds):
+    """(artist_key, norm_title) → my rating / wishlist, plus tag queries for my albums.
+    a collab is registered under every participant; the item object is shared, so dedupe by identity when iterating"""
+    out = {}
+    for r in db.execute("select artists, title, rating, wishlist from ratings"):
+        artists = json.loads(r["artists"])
+        item = {"rating": r["rating"], "wishlist": bool(r["wishlist"]), "title": r["title"],
+                "queries": [n for n in (artists[0]["latin"], artists[0]["name"]) if n]}
+        for a in artists:
+            key = seeds.alias.get(norm(a["latin"] or a["name"])) or norm(a["latin"] or a["name"])
+            item.setdefault("artist_key", key)
+            out[(key, norm_title(r["title"] or ""))] = item
+    return out
+
+
+def unique(lib: dict) -> list[dict]:
+    return list({id(v): v for v in lib.values()}.values())
 
 
 def lastfm_similar(db, seeds: Seeds, n_pos=300, n_neg=60) -> dict:

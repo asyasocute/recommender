@@ -9,14 +9,13 @@ import sys
 import time
 import unicodedata
 from collections import defaultdict
-from pathlib import Path
 
 import httpx
 from bs4 import BeautifulSoup
 
-from sync import latest_export
+from recommender.paths import ROOT
+from recommender.sync import latest_export
 
-ROOT = Path(__file__).parent
 CACHE = ROOT / "cache" / "bandcamp"
 OUT = ROOT / "data" / "bandcamp_candidates.json"
 UA = "Mozilla/5.0 (compatible; personal-music-recommender/0.1; research prototype)"

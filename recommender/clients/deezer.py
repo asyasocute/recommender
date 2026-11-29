@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from sources import COLLAB, Seeds, norm
+from recommender.sources import COLLAB, Seeds, norm
 
 API = "https://api.deezer.com"
 MIN_INTERVAL = 0.15  # documented limit: 50 requests / 5 s

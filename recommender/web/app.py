@@ -1,92 +1,24 @@
-"""local web ui. uv run web.py → http://127.0.0.1:8000"""
-import json
+"""local web ui. uv run python -m recommender.web → http://127.0.0.1:8000 (css/js in static/)"""
 import random
-import re
 import threading
 import traceback
 from datetime import datetime, timezone
 from html import escape
 from urllib.parse import quote, quote_plus, urlencode
 
-import uvicorn
+from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
-import recommend
-import sources
-import store
-import sync
+from recommender import candidates, heard, rank, sources, store, sync, text
+from recommender.clients import deezer, lastfm
 
 app = FastAPI()
+app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 state = {"busy": False, "log": ""}
 
-CSS = """
-:root { --fg:#111; --bg:#fff; --muted:#777; --line:#e5e5e5; --hover:#f6f6f6; }
-@media (prefers-color-scheme: dark) { :root { --fg:#e8e8e8; --bg:#111; --muted:#888; --line:#2a2a2a; --hover:#181818; } }
-body { font: 14px/1.45 -apple-system, system-ui, sans-serif; color:var(--fg); background:var(--bg); max-width:860px; margin:24px auto; padding:0 16px; }
-nav { display:flex; gap:18px; margin-bottom:16px; border-bottom:1px solid var(--line); }
-nav a { text-decoration:none; padding:6px 0; border-bottom:2px solid transparent; }
-nav a.on { border-bottom-color:var(--fg); font-weight:600; }
-.fresh { color:var(--muted); font-size:12px; margin:8px 0 0; }
-.bar { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin:10px 0 0; }
-.bar.foot { margin-top:24px; padding-top:12px; border-top:1px solid var(--line); }
-a.btn { text-decoration:none; display:inline-block; }
-form.add { display:flex; gap:8px; align-items:flex-start; margin:8px 0; }
-form.add textarea { flex:1; font:inherit; padding:6px; background:var(--bg); color:var(--fg); border:1px solid var(--line); }
-.hint { color:var(--muted); font-size:12px; }
-form.knobs { display:flex; gap:20px; align-items:center; flex-wrap:wrap; padding-bottom:16px; border-bottom:1px solid var(--line); }
-form.inline { display:inline; }
-label { display:flex; gap:8px; align-items:center; }
-input[type=range] { width:140px; }
-button, a.btn, select, input[type=number] { font:inherit; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:3px; }
-button, a.btn { padding:4px 10px; cursor:pointer; }
-button:hover, a.btn:hover { border-color:var(--muted); }
-button.small { font-size:12px; padding:1px 7px; color:var(--muted); }
-button.small:hover { color:var(--fg); }
-select, input[type=number] { padding:2px 4px; }
-table { width:100%; border-collapse:collapse; margin-top:8px; }
-td { padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
-tr:hover td { background:var(--hover); }
-td.n { color:var(--muted); width:2em; text-align:right; }
-td.act { width:8em; text-align:right; }
-td.act form { display:block; margin-bottom:4px; }
-img { width:44px; height:44px; display:block; border-radius:2px; object-fit:cover; }
-h2 { font-size:15px; margin:28px 0 4px; }
-h2 .m { font-weight:normal; }
-.t { font-weight:600; }
-.m, .via { color:var(--muted); font-size:12px; }
-a { color:inherit; }
-.tag { font-size:11px; color:var(--muted); border:1px solid var(--line); border-radius:3px; padding:0 5px; margin-left:6px; white-space:nowrap; }
-.status { color:var(--muted); font-size:12px; margin-left:auto; }
-td.info { position:relative; }
-.why { display:none; position:absolute; left:0; top:calc(100% - 4px); z-index:10; width:min(560px, 85vw); pointer-events:none;
-       background:var(--bg); border:1px solid var(--line); box-shadow:0 4px 16px rgba(0,0,0,.15); padding:8px 10px; font-size:12px; }
-.why div { margin:2px 0; }
-.why b { font-weight:600; }
-tr:hover .why { display:block; }
-"""
 
-# toggle «хочу послушать» in place instead of reloading the page (the forms still work without js)
-JS = """
-// remember the knobs: the «рекомендации» tab returns to the last settings
-try {
-  if (location.pathname === '/') localStorage.setItem('recs', location.search);
-  const t = document.getElementById('recs-tab'), q = localStorage.getItem('recs');
-  if (t && q) t.href = '/' + q;
-} catch (e) {}
-document.addEventListener('submit', async e => {
-  const f = e.target, a = new URL(f.action);
-  if (!['/want', '/unwant', '/skip', '/unskip', '/heard', '/unheard', '/notheard'].includes(a.pathname)) return;
-  e.preventDefault();
-  const r = await fetch(a, {method: 'POST', redirect: 'manual'});
-  if (r.type !== 'opaqueredirect' && !r.ok) return f.submit();
-  if (['/skip', '/unskip', '/heard', '/unheard', '/notheard'].includes(a.pathname)) return f.closest('tr').remove();
-  const b = f.querySelector('button'), q = a.searchParams;
-  if (a.pathname === '/want') { f.dataset.want = a.search; f.action = '/unwant?key=' + encodeURIComponent(q.get('key')); b.textContent = '✓ в списке'; }
-  else if (f.dataset.want) { f.action = '/want' + f.dataset.want; b.textContent = 'хочу послушать'; }
-  else f.closest('tr').remove();
-});
-"""
 
 SOURCE_LABELS = {"lastfm_similar": "похожие на last.fm", "deezer_similar": "похожие на deezer",
                  "scrobble_collabs": "фиты/продюсеры в твоих скробблах", "listenbrainz_similar": "слушают вместе (listenbrainz)"}
@@ -115,9 +47,9 @@ def _page(db, path, title, body):
                    f'{label}{f" <span class=m>{counts[href]}</span>" if counts.get(href) else ""}</a>' for href, label in TABS)
     refresh = '<meta http-equiv="refresh" content="5">' if state["busy"] else ""
     return f"""<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-{refresh}<title>{title}</title><style>{CSS}</style></head><body>
+{refresh}<title>{title}</title><link rel="stylesheet" href="/static/style.css"></head><body>
 <nav>{tabs}</nav>
-{body}<script>{JS}</script></body></html>"""
+{body}<script src="/static/app.js"></script></body></html>"""
 
 
 def _links(artist, title, deezer_url=None):
@@ -132,8 +64,8 @@ def _mine(db) -> set[str]:
 
 
 def _rated_keys(db) -> set[str]:
-    lib = recommend.library(db, sources.Seeds(db))
-    return {recommend.album_key(ak, t) for (ak, t), item in lib.items() if item["rating"] is not None}
+    lib = sources.library(db, sources.Seeds(db))
+    return {text.album_key(ak, t) for (ak, t), item in lib.items() if item["rating"] is not None}
 
 
 def _unheard(db) -> set[str]:
@@ -190,7 +122,7 @@ def _heard_tag(r) -> str:
 def _rows(recs, mine, back):
     out = []
     for i, r in enumerate(recs, 1):
-        key = recommend.album_key(r["artist_key"], r["title"])
+        key = text.album_key(r["artist_key"], r["title"])
         wish = ('<span class="tag">в моём списке</span>' if key in mine else
                 '<span class="tag">в вишлисте rym</span>' if r["wishlist"] else "")
         known = '<span class="tag">знакомый артист</span>' if r["known_artist"] else ""
@@ -227,7 +159,7 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     if seed is None:  # the seed lives in the url so a page reload shows the same list
         return RedirectResponse(f"/?{urlencode(dict(request.query_params) | {'seed': random.randrange(10**6)})}", status_code=303)
     db = store.connect()
-    pool = recommend.load_pool(db) or []
+    pool = candidates.load_pool(db) or []
     back = str(request.url.path) + (f"?{request.url.query}" if request.url.query else "")
     mine = _mine(db)  # read before filtering the pool
     # rank the whole pool once so mode filters/groups don't shift the percentile features
@@ -236,8 +168,8 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     unheard = _unheard(db)
     hidden = skipped | (mine if nowant else set())
     pool = [p | ({"wishlist": True} if k in mine else {}) | ({"heard_state": None, "heard": 0} if k in unheard else {})
-            for p in pool if (k := recommend.album_key(p["artist_key"], p["title"])) not in hidden]
-    ranked = recommend.rank(pool, explore, niche, len(pool), seed, hide_heard=not heard, min_tau=REROLL_TAU) if pool else []
+            for p in pool if (k := text.album_key(p["artist_key"], p["title"])) not in hidden]
+    ranked = rank.rank(pool, explore, niche, len(pool), seed, hide_heard=not heard, min_tau=REROLL_TAU) if pool else []
     modes = sorted({(p.get("mode_affinity") or 0, p["mode"]) for p in pool if p.get("mode")}, reverse=True)
     items = [r | {"rank": i} for i, r in enumerate((r for r in ranked if not mode or r.get("mode") == mode), 1)][:n]
     reroll = "/?" + urlencode({k: v for k, v in request.query_params.items() if k != "page"} | {"seed": random.randrange(10**6)})
@@ -253,7 +185,7 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
         body = f"<table>{_rows(items, mine, back)}</table>"
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with db:
-        db.executemany("insert into shown values (?,?)", [(recommend.album_key(r["artist_key"], r["title"]), now) for r in items])
+        db.executemany("insert into shown values (?,?)", [(text.album_key(r["artist_key"], r["title"]), now) for r in items])
     opts = "".join(f'<option value="{escape(m)}" {"selected" if m == mode else ""}>{escape(m)} ({aff:+.2f})</option>' for aff, m in modes)
     status = "обновляется… (страница обновится сама)" if state["busy"] else escape(state["log"])
     empty = "" if pool else "<p>пула кандидатов нет — нажми «обновить».</p>"
@@ -281,7 +213,7 @@ def _feedback(db, days=30) -> str:
     """of the albums the recs page showed in the last `days`, how many i then marked. the honest quality number:
     the offline eval only measures re-finding albums i already found myself"""
     row = db.execute(f"""
-        with s as (select distinct key from shown where shown_at >= datetime('now', '-{days} days'))
+        with s as (select distinct key from shown where datetime(shown_at) >= datetime('now', '-{days} days'))
         select count(*),
                sum(key in (select key from my_wishlist)), sum(key in (select key from my_heard)), sum(key in (select key from my_skip))
         from s""").fetchone()
@@ -315,14 +247,14 @@ def _scored(pool):
     """every pool item with its ranking features (no floor, no noise, no per-artist cap)"""
     if not pool:
         return []
-    f = recommend.features(pool)
+    f = rank.features(pool)
     return [p | {k: round(float(f[k][i]), 3) for k in ("fit", "novelty", "obscurity", "stature", "score")} | {"keep": bool(f["keep"][i])}
             for i, p in enumerate(pool)]
 
 
 def _pool_index(db):
-    scored = _scored(recommend.load_pool(db) or [])
-    return scored, {recommend.album_key(p["artist_key"], p["title"]): p for p in scored}
+    scored = _scored(candidates.load_pool(db) or [])
+    return scored, {text.album_key(p["artist_key"], p["title"]): p for p in scored}
 
 
 def _plain_row(r, note, action, label, back):
@@ -352,13 +284,13 @@ def wishlist(added: str = ""):
     # best fit first; a collab can sit in the pool under each artist → one row per album key
     rym = {}
     for p in sorted((p for p in scored if p["wishlist"]), key=lambda p: -p["score"]):
-        k = recommend.album_key(p["artist_key"], p["title"])
+        k = text.album_key(p["artist_key"], p["title"])
         if k not in mine_keys and k not in hidden:
             rym.setdefault(k, p)
     rated, skipped = _rated_keys(db), _skipped(db)
     started = {}
     for p in sorted(scored, key=lambda p: -p["score"]):
-        k = recommend.album_key(p["artist_key"], p["title"])
+        k = text.album_key(p["artist_key"], p["title"])
         if p.get("heard_state") in ("started", "repeat") and k not in rated | skipped:
             started.setdefault(k, p)
     todo = [p for p in started.values() if p["keep"]]  # only the ones the model thinks fit me
@@ -373,14 +305,14 @@ def wishlist(added: str = ""):
 <table>{"".join(rows) or '<tr><td class="m">пусто — жми «хочу послушать» в рекомендациях</td></tr>'}</table>
 <h2>вишлист на rym ({len(rym)} из {rym_n})</h2><div class="m">из последнего экспорта, меняется на самом rym; сверху то, что лучше подходит по вкусу</div>
 <table>{_rows(list(rym.values()), mine_keys, "/wishlist")}</table>
-<h2>дослушать ({len(todo)})</h2><div class="m">начала (меньше {int(recommend.FINISHED * 100)}% треков по скробблам) и альбом подходит тебе по модели; сверху то, что подходит лучше.
+<h2>дослушать ({len(todo)})</h2><div class="m">начала (меньше {int(heard.FINISHED * 100)}% треков по скробблам) и альбом подходит тебе по модели; сверху то, что подходит лучше.
  ещё {len(started) - len(todo)} начатых не подходят — не показаны</div>
 <table>{todo_rows}</table>""")
 
 
 def _heard_row(h, cover=None, remove=False, confirm=False):
     frac = f"{h['tracks']}/{h['total']}" if h["total"] else str(h["tracks"])
-    rep = f" · «{escape(h['top'][0])}» {h['top'][1]}×" if h["top"][1] >= recommend.REPEAT_PLAYS else ""
+    rep = f" · «{escape(h['top'][0])}» {h['top'][1]}×" if h["top"][1] >= heard.REPEAT_PLAYS else ""
     img = f'<img src="{escape(cover)}" alt="">' if cover else ""
     return (f'<tr><td>{img}</td><td><span class="t">{escape(h["title"])}</span> — {escape(h["artist"])}'
             f'<div class="m">{frac} тр.{rep} · последний раз {datetime.fromtimestamp(h["last"], timezone.utc):%Y-%m-%d}'
@@ -410,14 +342,14 @@ def rate():
         r = dict(r) | {"cover": p.get("cover") if p else None}
         marked_rows.append(_plain_row(r, f"отметила {r['added_at'][:10]}", "/unheard", "не слушала", "/rate"))
     marked_keys = {r["key"] for r in marked}
-    heard = [h for h in recommend.load_heard(db)
-             if h["state"] == "finished" and h["key"] not in rated | marked_keys | _unheard(db) | _skipped(db)]
-    heard_rows = [_heard_row(h, h.get("cover") or (by_key.get(h["key"]) or {}).get("cover"), confirm=True) for h in heard]
+    finished = [h for h in heard.load_heard(db)
+                if h["state"] == "finished" and h["key"] not in rated | marked_keys | _unheard(db) | _skipped(db)]
+    heard_rows = [_heard_row(h, h.get("cover") or (by_key.get(h["key"]) or {}).get("cover"), confirm=True) for h in finished]
     return _page(db, "/rate", "оценить", f"""
 <p class="hint">оцени на rym (ссылка «rym» у каждого альбома), потом скачай экспорт и нажми «обновить» в рекомендациях — оценённое отсюда уйдёт само и попадёт в модель.</p>
 <h2>отметила «слушала» ({len(marked)})</h2>
 <table>{"".join(marked_rows) or '<tr><td class="m">пусто — жми «слушала» в рекомендациях</td></tr>'}</table>
-<h2>дослушала по скробблам, но не оценила ({len(heard)})</h2><div class="m">от {int(recommend.FINISHED * 100)}% треков альбома, оценки на rym нет</div>
+<h2>дослушала по скробблам, но не оценила ({len(finished)})</h2><div class="m">от {int(heard.FINISHED * 100)}% треков альбома, оценки на rym нет</div>
 <table>{"".join(heard_rows)}</table>""")
 
 
@@ -453,16 +385,16 @@ async def add(request: Request):
     from urllib.parse import parse_qs
     text = parse_qs((await request.body()).decode()).get("lines", [""])[0]
     db = store.connect()
-    dz, fm, seeds = recommend.Deezer(db), recommend.LastFM(db), sources.Seeds(db)
+    dz, fm, seeds = deezer.Deezer(db), lastfm.LastFM(db), sources.Seeds(db)
     ok, bad = [], []
     for line in filter(str.strip, text.splitlines()):
-        parsed = recommend.parse_line(line)
+        parsed = text.parse_line(line)
         if not parsed:
             bad.append(line.strip())
             continue
-        a = recommend.resolve_album(dz, fm, *parsed)
+        a = candidates.resolve_album(dz, fm, *parsed)
         k = sources.norm(a["artist"])
-        key = recommend.album_key(seeds.alias.get(k, k), a["title"])
+        key = text.album_key(seeds.alias.get(k, k), a["title"])
         with db:
             db.execute("insert or ignore into my_wishlist values (?,?,?,?,?,?)",
                        (key, a["artist"], a["title"], a["cover"], a["url"], datetime.now(timezone.utc).isoformat(timespec="seconds")))
@@ -528,8 +460,8 @@ def _sync_job():
         sync.sync_ratings(db, sync.parse_export(sync.latest_export()))
         sync.sync_releases(db)
         sync.import_scrobbles(db, online=True)
-        recommend.save_pool(db, recommend.build_pool(db))
-        recommend.save_heard(db, recommend.build_heard(db))
+        candidates.save_pool(db, candidates.build_pool(db))
+        heard.save_heard(db, heard.build_heard(db))
         state["log"] = "обновлено"
     except BaseException as e:  # SystemExit from sync carries a user-facing message
         state["log"] = f"ошибка: {e}"
@@ -545,6 +477,3 @@ def run_sync():
         threading.Thread(target=_sync_job, daemon=True).start()
     return RedirectResponse("/", status_code=303)
 
-
-if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000)

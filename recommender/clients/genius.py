@@ -12,8 +12,8 @@ from datetime import datetime, timezone
 
 import httpx
 
-from lastfm import env
-from sources import Seeds, norm
+from recommender.clients.lastfm import env
+from recommender.sources import Seeds, norm
 
 API = "https://api.genius.com"
 MIN_INTERVAL = 0.4
@@ -121,7 +121,7 @@ def genius_graph(db, seeds: Seeds, n_seeds=N_SEEDS, verbose=False) -> dict:
 
 
 if __name__ == "__main__":
-    import store
+    from recommender import store
     db = store.connect()
     s = Seeds(db)
     known = s.known()

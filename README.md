@@ -7,66 +7,67 @@ design decisions, findings, eval numbers and status live in [NOTES.md](NOTES.md)
 
 ```
 uv sync
+cp .env.example .env   # fill in, chmod 600
 ```
 
-`.env` (chmod 600, see `.env.example`): `RYM_USER`, `LASTFM_API_KEY`, `LASTFM_USER`, `GENIUS_TOKEN` (genius client access token; the client secret is not needed).
+`.env`: `RYM_USER`, `LASTFM_API_KEY`, `LASTFM_USER`, `GENIUS_TOKEN` (genius client access token; the client secret is not needed).
 
 ## rym
 
-no automated requests to rateyourmusic.com (account-ban risk, see NOTES.md). to update ratings: rate on rym → profile → export your data → csv lands in ~/Downloads → «обновить» on the site (or `uv run sync.py`).
-the old CDP-based fetcher is kept locally only and is not part of this repo; 94 release pages it saved stay in `cache/html/` (not committed).
+no automated requests to rateyourmusic.com (account-ban risk, see NOTES.md). to update ratings: rate on rym → profile → export your data → csv lands in ~/Downloads → «обновить данные» on the site.
+94 release pages saved earlier stay in `cache/html/` (not committed; the old fetcher is not part of this repo).
 
 ## everyday use
 
 ```
-uv run web.py                  # http://127.0.0.1:8000
+uv run python -m recommender.web      # http://127.0.0.1:8000
 ```
 
-tabs: рекомендации (explore / niche knobs, taste-mode filter, «по группам», hover card «почему»), хочу послушать (my list, дослушать, rym wishlist), оценить (marked «слушала» or finished by scrobbles, not rated yet), скрыто («не хочу»).
+tabs:
+- **рекомендации**: explore / niche knobs, taste-mode filter, «по группам», hover card «почему», «перемешать», hide-my-list checkbox, feedback metric at the bottom.
+- **хочу послушать**: my list (add by hand: «artist — album» per line), rym wishlist, дослушать (started albums the model thinks fit).
+- **оценить**: marked «слушала» or finished by scrobbles, not rated yet.
+- **скрыто**: «не хочу».
+
 buttons per album: хочу послушать / слушала / не хочу. none of them is a taste signal; only rym ratings train the model.
-«обновить» = newest export + new scrobbles + candidate pool rebuild (a few minutes).
 
 ## pipeline (cli)
 
 ```
-uv run sync.py                 # newest rym csv export → ratings (+history), cached release pages, scrobble dumps, new scrobbles via last.fm
-uv run sync.py --offline       # same without last.fm
-uv run recommend.py --rebuild  # rebuild candidate pool + heard list; without --rebuild just ranks (--explore 0.7 --niche 0.5 -n 30)
-uv run evaluate.py             # artist-level holdout recall@k per candidate source
-uv run evaluate.py albums      # album-level holdout: full pipeline on 5 folds (pools cached in data/eval_pools.json; delete after changing build_pool)
-uv run genius.py               # genius producer/feature graph source (crawl + preview)
-uv run listenbrainz.py         # listenbrainz lb-radio source (crawl + preview)
-uv run taste.py                # analysis: nmf modes on rym descriptors
+uv run python -m recommender.sync [--offline]        # newest rym export → ratings (+history), cached release pages, scrobbles
+uv run python -m recommender.candidates --rebuild    # rebuild the candidate pool + heard list (without --rebuild: just rank)
+uv run python -m recommender.evaluate                # artist-level holdout recall@k per candidate source
+uv run python -m recommender.evaluate albums         # album-level holdout of the full pipeline + random / popularity baselines
+uv run python -m recommender.clients.genius          # genius producer/feature graph (crawl + preview; not in the fusion yet)
+uv run python -m recommender.clients.listenbrainz    # listenbrainz lb-radio (crawl + preview)
 ```
 
-nothing is baked in: everything is recomputed from the db. scrobbles: drop last.fm export dumps as `data/scrobbles-*.json` and run sync; duplicates are ignored.
+nothing is baked in: everything is recomputed from the db. scrobbles: drop last.fm export dumps as `data/scrobbles-*.json` and run sync.
 
 ## layout
 
-| path | what |
-|---|---|
-| `web.py` | fastapi, server-rendered pages + a little js (buttons without reload, remembered knobs) |
-| `recommend.py` | candidate pool (fused artist sources → deezer albums → last.fm tags → tf-idf profile, stature, heard states, nmf modes, «почему» data) and ranking (fit weights, explore/niche, mmr diversity) |
-| `sources.py` | taste seeds, last.fm similar artists, scrobble collab/producer graph, weighted rank fusion |
-| `deezer.py` | deezer public api (search, related, albums) + deezer source |
-| `genius.py` | genius api + producer/feature graph source |
-| `listenbrainz.py` | listenbrainz lb-radio + musicbrainz ids source |
-| `lastfm.py` | last.fm api client (similar, tags, top albums, album info, recent tracks) |
-| `evaluate.py` | artist-level and album-level holdout evaluation |
-| `sync.py` | export → `ratings` + `rating_history`; cached release pages → `releases`; dumps/api → `scrobbles` |
-| `store.py` | sqlite schema (`data/music.db`) |
-| `rym.py` | rym parsers (export-era: only the cached release pages are parsed) |
-| `taste.py` | analysis (nmf modes on rym descriptors) |
-| `bandcamp.py` | bandcamp buyer-overlap source (prototype, not in the pool) |
-| `cache/html/` | raw rym pages; never delete |
-| `data/` | db, archived rym exports (`exports/`), scrobble dumps, eval pools |
+```
+recommender/
+  paths.py          repo-root paths (data/, cache/, .env)
+  store.py          sqlite schema (data/music.db)
+  sync.py           rym csv export → ratings; cached rym pages → releases; scrobbles
+  rym.py            rym parsers (only the cached release pages are parsed now)
+  text.py           title normalization, tag junk, non-album / non-artist filters, «artist — album» parsing
+  sources.py        taste seeds, my library, last.fm similar, scrobble collab/producer graph, weighted rank fusion
+  clients/          lastfm.py, deezer.py, listenbrainz.py, genius.py — api clients (+ their candidate sources)
+  candidates.py     candidate pool: fused artists → deezer albums → tags → taste profile, stature, modes, «почему»
+  heard.py          finished / started / on-repeat from scrobbles
+  rank.py           fit, explore / niche, sampling, mmr diversity
+  evaluate.py       artist-level and album-level holdout eval, robustness to rating noise
+  web/              app.py (fastapi, server-rendered), static/style.css, static/app.js
+experimental/       taste.py (nmf on rym descriptors), bandcamp.py (buyer-overlap prototype) — not used by the app
+```
 
 ## db
 
-- `ratings(album_id, url, artists, rating, wishlist, date, synced_at, title)`: current collection, rating in stars, null = unrated.
-- `rating_history(album_id, rating, wishlist, seen_at)`: one row per new/changed/removed item per sync.
-- `releases(album_id, url, data, parser_version, parsed_at)`: parsed rym pages (94).
-- `scrobbles(uts, artist, album, track, *_mbid)`.
-- `lastfm_cache`, `api_cache(key, response, fetched_at)`: raw api responses (api_cache key = `service:path?params`, services deezer / genius / lb / mb).
-- `pool(built_at, data)`: candidate pool; `heard(data)`: scrobbled unrated albums with heard state.
-- `my_wishlist`, `my_heard`, `my_skip`: the site's «хочу послушать» / «слушала» / «не хочу» (key = `artist_key|norm_title`).
+- `ratings`, `rating_history`: current rym collection and every change seen across syncs.
+- `releases`: parsed rym pages (94). `scrobbles`.
+- `lastfm_cache`, `api_cache`: raw api responses (api_cache keys `deezer:` / `genius:` / `lb:` / `mb:`).
+- `pool`, `heard`: candidate pool and scrobbled-unrated albums with heard state (rebuilt by «обновить данные»).
+- `my_wishlist`, `my_heard`, `my_skip`, `my_unheard`: the site's «хочу» / «слушала» / «не хочу» / «не слушала» (key `artist_key|norm_title`).
+- `shown`: albums the recs page showed, for the feedback metric.

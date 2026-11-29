@@ -1,7 +1,7 @@
 import json
 import time
 from datetime import datetime, timezone
-from pathlib import Path
+from recommender.paths import ENV
 
 import httpx
 
@@ -11,8 +11,7 @@ RETRYABLE = {8, 11, 16, 29}  # operation failed, service offline, temporary erro
 
 
 def env() -> dict[str, str]:
-    p = Path(__file__).parent / ".env"
-    return dict(l.split("=", 1) for l in p.read_text().split() if "=" in l)
+    return dict(l.split("=", 1) for l in ENV.read_text().split() if "=" in l)
 
 
 class LastFM:

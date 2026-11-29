@@ -1,8 +1,8 @@
 import json
 import sqlite3
-from pathlib import Path
+from recommender.paths import DATA
 
-DB = Path(__file__).parent / "data" / "music.db"
+DB = DATA / "music.db"
 
 SCHEMA = """
 create table if not exists ratings (

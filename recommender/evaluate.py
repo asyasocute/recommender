@@ -6,8 +6,6 @@ run the source on the rest, and measure how many hidden artists show up in the t
 import json
 import random
 
-import sources
-import store
 
 LIKED = 4.0
 FOLDS = 5
@@ -50,8 +48,9 @@ from pathlib import Path
 
 import numpy as np
 
-import recommend
-from lastfm import LastFM
+from recommender import candidates, rank, sources, store, text
+from recommender.clients.lastfm import LastFM
+from recommender.paths import DATA
 
 DISLIKED = 3.0
 RAP = re.compile(r"rap|hip.?hop|trap|plugg|rage|drill|jerk|drain|sigilkore")
@@ -59,7 +58,7 @@ SC_RAP = re.compile(r"cloud rap|plugg|rage|jerk|drain|sigilkore|underground hip.
 
 
 def _album_keys(artists, title):
-    t = recommend.norm_title(title or "")
+    t = text.norm_title(title or "")
     return {(sources.norm(n), t) for a in artists for n in (a["latin"], a["name"]) if n}
 
 
@@ -79,11 +78,11 @@ def holdout_pools(db, folds=FOLDS, seed=0):
             tmp = store.connect(path)
             keys = set().union(*(_album_keys(json.loads(r["artists"]), r["title"]) for r in held))
             gone = [(r["uts"], r["artist"], r["track"]) for r in tmp.execute("select uts, artist, album, track from scrobbles")
-                    if (sources.norm(r["artist"]), recommend.norm_title(r["album"] or "")) in keys]
+                    if (sources.norm(r["artist"]), text.norm_title(r["album"] or "")) in keys]
             with tmp:
                 tmp.executemany("delete from ratings where album_id = ?", [(r["album_id"],) for r in held])
                 tmp.executemany("delete from scrobbles where uts = ? and artist = ? and track = ?", gone)
-            pool = recommend.build_pool(tmp)
+            pool = candidates.build_pool(tmp)
             with db:
                 for t in ("lastfm_cache", "api_cache"):
                     db.executemany(f"insert or ignore into {t} values (?, ?, ?)",
@@ -98,8 +97,8 @@ def match_held(held, pool):
     """index of each held-out album in the pool (or None)"""
     where = {}
     for j, p in enumerate(pool):
-        where.setdefault((p["artist_key"], recommend.norm_title(p["title"])), j)
-        where.setdefault((sources.norm(p["artist"]), recommend.norm_title(p["title"])), j)
+        where.setdefault((p["artist_key"], text.norm_title(p["title"])), j)
+        where.setdefault((sources.norm(p["artist"]), text.norm_title(p["title"])), j)
     out = []
     for r in held:
         j = next((where[k] for k in _album_keys(json.loads(r["artists"]), r["title"]) if k in where), None)
@@ -118,7 +117,7 @@ BASELINES = {
 }
 
 
-def album_metrics(folds_data, fm, explore=0.5, niche=0.5, w=recommend.FIT_WEIGHTS, baseline=None):
+def album_metrics(folds_data, fm, explore=0.5, niche=0.5, w=rank.FIT_WEIGHTS, baseline=None):
     """per segment: share of liked held-out albums that reach the pool; mean score percentile of liked vs disliked
     among all candidates; auc liked-vs-disliked; share of liked in the top 100"""
     acc = {}
@@ -126,9 +125,9 @@ def album_metrics(folds_data, fm, explore=0.5, niche=0.5, w=recommend.FIT_WEIGHT
         if baseline:
             s = BASELINES[baseline](pool, np.random.default_rng(0))
         else:
-            f = recommend.features(pool, explore, niche, w)
+            f = rank.features(pool, explore, niche, w)
             s = np.where(f["keep"], f["score"], -np.inf)
-        pct = recommend._pct(s)
+        pct = rank._pct(s)
         top = set(np.argsort(-s)[:100])
         for r, j in zip(held, idx):
             liked, disliked = r["rating"] >= LIKED, r["rating"] <= DISLIKED
@@ -157,7 +156,7 @@ def album_metrics(folds_data, fm, explore=0.5, niche=0.5, w=recommend.FIT_WEIGHT
     return out
 
 
-def album_eval(db, cache=Path(__file__).parent / "data" / "eval_pools.json"):
+def album_eval(db, cache=DATA / "eval_pools.json"):
     """pools per fold are slow to build; cached so ranking changes can be re-scored instantly (delete to rebuild)"""
     if cache.exists():
         data = json.loads(cache.read_text())
@@ -183,7 +182,7 @@ if __name__ == "__main__":
                 print(f"  {seg:7} {m}")
     else:
         print(f"loved artists: {len(loved_artists(db, sources.Seeds(db)))}")
-        from deezer import deezer_similar
+        from recommender.clients.deezer import deezer_similar
         for fn in (sources.scrobble_collabs, sources.fuse(sources.lastfm_similar, deezer_similar),
                    sources.fuse(sources.lastfm_similar, deezer_similar, sources.scrobble_collabs)):
             print(f"{fn.__name__} recall@k:", recall_at_k(fn, db), flush=True)
@@ -193,11 +192,11 @@ def robustness(db, noise=0.15, runs=3, top=50, seed=0, steps=(-1.0, -0.5, 0.5, 1
     """how much the top of the list moves when a share of my ratings is randomly nudged by ±0.5–1 star
     (stand-in for careless or outdated ratings). returns overlap of the top-`top` with the clean run per noisy run"""
     def top_keys(pool):
-        f = recommend.features(pool, 0.5, 0.5)
+        f = rank.features(pool, 0.5, 0.5)
         order = [i for i in np.argsort(-f["score"]) if f["keep"][i]]
-        return {recommend.album_key(pool[i]["artist_key"], pool[i]["title"]) for i in order[:top]}
+        return {text.album_key(pool[i]["artist_key"], pool[i]["title"]) for i in order[:top]}
 
-    clean = top_keys(recommend.build_pool(db))
+    clean = top_keys(candidates.build_pool(db))
     rng = random.Random(seed)
     out = []
     tmpdir = Path(tempfile.mkdtemp())
@@ -213,7 +212,7 @@ def robustness(db, noise=0.15, runs=3, top=50, seed=0, steps=(-1.0, -0.5, 0.5, 1
                 for r in rng.sample(rows, int(noise * len(rows))):
                     new = min(5.0, max(0.5, r["rating"] + rng.choice(steps)))
                     tmp.execute("update ratings set rating = ? where album_id = ?", (new, r["album_id"]))
-            out.append(round(len(clean & top_keys(recommend.build_pool(tmp))) / top, 2))
+            out.append(round(len(clean & top_keys(candidates.build_pool(tmp))) / top, 2))
             tmp.close()
     finally:
         shutil.rmtree(tmpdir)

@@ -1,7 +1,7 @@
 """bring data/music.db up to date. never touches rateyourmusic.com (decision 2026-11-28, see NOTES.md).
 
-uv run sync.py              # newest rym csv export + cached release pages + scrobble dumps + new scrobbles from last.fm
-uv run sync.py --offline    # same without last.fm
+uv run python -m recommender.sync              # newest rym csv export + cached release pages + scrobble dumps + new scrobbles from last.fm
+uv run python -m recommender.sync --offline    # same without last.fm
 """
 import argparse
 import csv
@@ -11,11 +11,10 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-import rym
-import store
-from lastfm import LastFM
+from recommender import rym, store
+from recommender.clients.lastfm import LastFM
+from recommender.paths import DATA
 
-DATA = Path(__file__).parent / "data"
 EXPORTS = DATA / "exports"
 DOWNLOADS = Path.home() / "Downloads"
 
