@@ -1,6 +1,7 @@
 """text normalization and filters shared by the pipeline: album titles, tag junk, non-albums, hand-typed lines"""
 import re
 import unicodedata
+from difflib import SequenceMatcher
 
 JUNK_TAGS = re.compile(r"^(\d{4}s?|\d0s|seen live|albums? i own|favou?rites?|favou?rite albums?|my .*|best .*|awesome|love|amazing|beautiful|good|"
                        r"spotify|soundcloud|bandcamp|vinyl|cd|lp|ep|album|mixtape|under \d+ listeners|.*\d+ listeners|"
@@ -30,6 +31,16 @@ def norm_title(t: str) -> str:
     t = re.sub(r"\s*[\(\[][^)\]]*[\)\]]", "", t) or t
     t = re.sub(rf"\s*(:|-|–)\s*[^:–-]*{EDITION}.*$", "", t)
     return re.sub(r"[\W_]+", "", t) or t
+
+
+def same_title(a: str, b: str) -> bool:
+    """normalized titles that are the same album spelled differently («lift yr. skinny fists» / «lift your skinny fists»).
+    numbers must match exactly, so sequels (pinkprint 2 / 3, vol. 4) stay apart"""
+    if a == b:
+        return True
+    if re.findall(r"\d+", a) != re.findall(r"\d+", b) or min(len(a), len(b)) < 6:
+        return False
+    return SequenceMatcher(None, a, b).ratio() >= 0.85
 
 
 def clean_tags(tags: list[tuple[str, int]]) -> dict[str, float]:
@@ -73,3 +84,8 @@ assert NOT_AN_ALBUM.search("Live At Sin-é") and NOT_AN_ALBUM.search("You're Not
 
 
 assert clean_tags([("2018", 50), ("dream pop", 100), ("seen live", 80), ("rare", 2), ("govno", 40), ("overrated", 30)]) == {"dream pop": 1.0}
+
+
+assert same_title(norm_title("Lift Yr. Skinny Fists Like Antennas to Heaven!"), norm_title("Lift Your Skinny Fists Like Antennas to Heaven"))
+assert not same_title(norm_title("pinkPrint 2"), norm_title("pinkPrint 3")) and not same_title(norm_title("Free Spirits, Vol. 4"), norm_title("Free Spirits, Vol. 3"))
+assert not same_title("dg", "dgg") and not same_title(norm_title("Eversince"), norm_title("Exeter"))

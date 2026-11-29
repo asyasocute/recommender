@@ -7,6 +7,7 @@ uv run python -m recommender.candidates [--rebuild] [--explore 0.7 --niche 0.5 -
 import argparse
 import json
 import math
+import re
 from datetime import datetime, timezone
 
 import numpy as np
@@ -23,7 +24,7 @@ from recommender.clients.listenbrainz import listenbrainz_similar
 from recommender.heard import _attach_heard, build_heard, save_heard
 from recommender.rank import rank
 from recommender.sources import library, unique
-from recommender.text import NOT_AN_ALBUM, NOT_AN_ARTIST, album_key, clean_tags, norm_title
+from recommender.text import NOT_AN_ALBUM, NOT_AN_ARTIST, album_key, clean_tags, norm_title, same_title
 
 N_NEW_ARTISTS = 400
 
@@ -37,6 +38,10 @@ N_KNOWN_ARTISTS = 300
 
 
 ALBUMS_PER_ARTIST = 5
+# many releases she cares about aren't on streaming (user, 2026-11-29): per artist, up to this many well-listened
+# last.fm albums deezer doesn't carry; stature ≥ 0.4 ≈ at least ~1/6 of the artist's most played release
+OFF_STREAMING_PER_ARTIST = 2
+OFF_STREAMING_MIN_STATURE = 0.4
 
 
 N_MODES = 12
@@ -77,6 +82,50 @@ def stature(fm: LastFM, names: list[str]) -> dict[str, float]:
     return {}
 
 
+def _same_artist(a: str, b: str) -> bool:
+    """artist keys that are one act under rym's and the streaming name («blackkraylilrari» / «blackkray»)"""
+    return a == b or min(len(a), len(b)) >= 5 and (a.startswith(b) or b.startswith(a))
+
+
+assert _same_artist("blackkraylilrari", "blackkray") and not _same_artist("lil", "liltracy") and not _same_artist("che", "chelsea")
+
+
+NON_LATIN = re.compile(r"[^\x00-\u024f]")
+
+
+def _rated_aliases(dz: Deezer, d: dict, titles: list[str]) -> set[str]:
+    """norm titles of deezer albums that are my rated albums under another script (무너지기 = Crumbling,
+    ワールドイズユアーズ = World Is Yours): deezer's own search maps the original title to its latin one.
+    only a latin first hit by the same artist counts. shortcut: romanizations deezer can't find (ランプ幻想 = Lamp Genso)
+    still slip through; a kana/hangul romanizer would catch them"""
+    out = set()
+    for title in titles:
+        if not NON_LATIN.search(title):
+            continue
+        hits = dz.get("/search/album", q=f"{d['name']} {title}", limit=5).get("data", [])
+        if hits and sources.norm(hits[0]["artist"]["name"]) == sources.norm(d["name"]) and not NON_LATIN.search(hits[0]["title"]):
+            out.add(norm_title(hits[0]["title"]))
+    return out
+
+
+def _lastfm_albums(fm: LastFM, names: list[str], skip: set[str], n=ALBUMS_PER_ARTIST, min_stature=0.0, st=None) -> list[str]:
+    """most played albums on last.fm not in `skip` (my library / what deezer has); skips non-albums and, with
+    min_stature, releases far less played than the artist's biggest one"""
+    st = st or {}
+    for name in dict.fromkeys(names):
+        if top := fm.top_albums(name):
+            out = []
+            for title, _ in top:
+                t = norm_title(title)
+                if (title != "(null)" and not NOT_AN_ALBUM.search(title) and not any(same_title(t, s) for s in skip)
+                        and t not in {norm_title(x) for x in out} and st.get(t, 1.0) >= min_stature):
+                    out.append(title)
+                if len(out) == n:
+                    break
+            return out
+    return []
+
+
 def _dedupe_via(via):
     """fused sources each list the same seed; keep its first (strongest) entry"""
     seen, out = set(), []
@@ -109,10 +158,13 @@ def build_pool(db) -> list[dict]:
         if item["wishlist"] and item["rating"] is None and k not in artists:
             artists[k] = {"name": item["queries"][0], "artist_score": 0.0, "via": [("wishlist", 0)], "known": True, "queries": item["queries"]}
 
-    pool, seen_ids = [], set()  # collabs show up under every participating artist
+    # a long, distinctive title i rated counts as rated under any artist name (black kray = sickboyrari = …)
+    rated_titles = {t for (_, t), item in lib.items() if item["rating"] is not None and len(t) >= 8}
+    pool, seen_ids, no_deezer = [], set(), []  # collabs show up under every participating artist
     for i, (k, a) in enumerate(artists.items()):
         d = dz.find_artist(a["queries"])
         if not d:
+            no_deezer.append((k, a, set(), ALBUMS_PER_ARTIST))
             continue
         best: dict[str, dict] = {}
         for al in dz.albums(d["id"]):
@@ -122,17 +174,21 @@ def build_pool(db) -> list[dict]:
             if t not in best or al["fans"] > best[t]["fans"]:
                 best[t] = al
         mine = {t for (ak, t) in lib if ak == k}
+        rated_here = {t for (ak, t), item in lib.items() if item["rating"] is not None and _same_artist(ak, k)} | rated_titles
+        rated_aliases = _rated_aliases(dz, d, [lib[(k, t)]["title"] for t in mine - best.keys() if lib[(k, t)]["rating"] is not None])
         st = stature(fm, a["queries"] + [d["name"]])
         picks = []
         for t, al in sorted(best.items(), key=lambda kv: -kv[1]["fans"]):
             lib_item = lib.get((k, t))
-            if lib_item and lib_item["rating"] is not None:
-                continue  # already rated
+            if lib_item and lib_item["rating"] is not None or t in rated_aliases or any(same_title(t, r) for r in rated_here):
+                continue  # already rated (possibly spelled differently or in another script)
             if lib_item is None and t in mine:
                 continue
             picks.append((t, al, bool(lib_item and lib_item["wishlist"])))
         # wishlist albums always make it in; others capped per artist
         picks = [p for p in picks if p[2]] + [p for p in picks if not p[2]][:ALBUMS_PER_ARTIST]
+        # plus what deezer doesn't carry (soundcloud-only mixtapes etc.), from last.fm
+        no_deezer.append((k, a, set(best), OFF_STREAMING_PER_ARTIST))
         for t, al, wish in picks:
             seen_ids.add(al["id"])
             pool.append({
@@ -145,7 +201,7 @@ def build_pool(db) -> list[dict]:
         if i % 25 == 0:
             print(f"artists {i}/{len(artists)}, albums {len(pool)}", flush=True)
 
-    def extra(k, artist, title, *, wishlist, info=None, cover=None, url=None, tags_from=None, via="wishlist", stature_=None):
+    def extra(k, artist, title, *, wishlist, info=None, cover=None, url=None, tags_from=None, via="wishlist", stature_=None, sources_=()):
         """an album outside the deezer discography walk: rym wishlist, my list, albums i started"""
         info = info or {}
         in_pool.add(album_key(k, title))
@@ -153,13 +209,26 @@ def build_pool(db) -> list[dict]:
             "artist_key": k, "artist": info.get("artist") or artist, "title": title, "year": "", "type": "album",
             "fans": None, "deezer_url": url if url and "deezer" in url else None, "lastfm_url": info.get("url"),
             "cover": cover or lastfm_cover(info), "wishlist": wishlist, "known_artist": k in known,
-            "artist_score": artists.get(k, {}).get("artist_score", 0.0), "via": [(via, 0)], "sources": [],
+            "artist_score": artists.get(k, {}).get("artist_score", 0.0), "via": via if isinstance(via, list) else [(via, 0)],
+            "sources": list(sources_),
             "tags": album_tags(fm, tags_from or [artist], title), "stature": stature_,
         })
 
     # rym wishlist albums deezer doesn't have: still in the pool (wishlist stays in recs), cover/tags from last.fm
     in_pool = {album_key(p["artist_key"], p["title"]) for p in pool}
     rym_info: dict[str, dict] = {}
+
+    # albums only last.fm knows: whole discographies of artists deezer doesn't have (godspeed…), and for everyone else
+    # the well-listened releases that aren't on streaming (soundcloud / youtube-only mixtapes)
+    for k, a, on_deezer, n in no_deezer:
+        st = stature(fm, a["queries"])
+        skip = {t for (ak, t) in lib if _same_artist(ak, k)} | on_deezer | rated_titles
+        for title in _lastfm_albums(fm, a["queries"], skip, n, min_stature=OFF_STREAMING_MIN_STATURE if on_deezer else 0.0, st=st):
+            info = fm.album_info(a["queries"][0], title)
+            tracks = (info.get("tracks") or {}).get("track") or []
+            if album_key(k, title) not in in_pool and isinstance(tracks, list) and len(tracks) >= 4:  # not a single
+                extra(k, a["name"], title, wishlist=False, info=info, tags_from=a["queries"], via=a["via"], sources_=a.get("sources", []),
+                      stature_=st.get(norm_title(title)))
     # artist aliases differ between rym and deezer (Lazygod = Cartier God): a wishlist title already in the pool counts too
     wish_titles = {norm_title(p["title"]) for p in pool if p["wishlist"]}
     for item in unique(lib):

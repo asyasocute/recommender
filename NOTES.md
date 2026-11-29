@@ -153,3 +153,25 @@ user said: soundcloud rap must show up well; wants grouping; sees releases she h
 - user doesn't want a paste box for rym recs on the site (removed). instead, on request, I open her rym recommendations page once via her helium (CDP, local fetch.py, `uv run --with playwright`) → saved in cache/html → `uv run python -m recommender.rym_import` (`rym.parse_recs_html`, «Sonemic Recommends» only) → `rym_recs` table.
 - rym recs vs ours (2026-11-29, 99 rym recs): only 9 were in our pool (we ranked Smashing Pumpkins / Placebo top 10%, the rest mid/low); 90 we never proposed — mostly alt/indie rock, art pop, indietronica (built to spill, modest mouse, broken social scene, postal service, stereolab, sufjan, fiona apple, sheena ringo) + old cloud rap (metro zu, black kray, gravity boys, yung bruh, surf gang). that's exactly our weak segment ("other": in_pool 0.49). 28 of them by artists she knows.
 - as album extras only, the model buried them (16/99 passed the fit floor, 0 in top 30: artist_score 0 because no similarity link) → `sources.rym_recs` is now a fused candidate source (weight 1.0, position weight 1/log2(pos+2)) → 83/99 pass the floor, 1 / 3 / 4 in top 30 at explore 0 / 0.5 / 1. can't be evaluated offline (rym saw all her ratings → leakage); judged online: the feedback line under the recs is split «наши» vs «от rym».
+
+## handoff 2026-11-29 (end of session; next agent: read this section first)
+
+**state:** everything committed and pushed to github.com/asyasocute/recommender (private). site: `uv run python -m recommender.web` → http://127.0.0.1:8000 (restart it after any code change). tests: `uv run pytest` (7, all green). a pool rebuild with the last changes may still have been running when the session ended — if the site looks stale, run `uv run python -m recommender.candidates --rebuild`.
+
+**done this session (details above):** listenbrainz + scrobble-collab sources; candidate-gap fix (known low-weight artists); KNOWN_VIA_SIMILAR 0.3; heard states (finished / started / repeat, model decides «дослушать»); site tabs (рекомендации / хочу послушать / оценить / скрыто), buttons хочу / слушала / не хочу / не слушала / переслушать, hand-add «artist — album», reroll, clear slider names, why-card, feedback metric split «наши» vs «от rym»; restructure into `recommender/`; audit fixes (cache expiry 30 d, tie-aware percentiles, retries, lock, origin check, tests); rym recs as a fused source (`recommender/rym_import.py`, page fetched only when she asks).
+
+**last changes (2026-11-29, after the audit), not yet covered by an album eval:**
+- cross-script rated albums: `candidates._rated_aliases` (deezer search maps 무너지기 → Crumbling, ワールドイズユアーズ → World Is Yours; romanizations like ランプ幻想 = Lamp Genso still slip through).
+- fuzzy title match `text.same_title` (lift yr. / lift your; numbers must match so pinkprint 2 ≠ 3) for rated detection.
+- `_same_artist` prefix match (blackkraylilrari / blackkray) + any rated title of ≥ 8 chars counts as rated under any artist name (black kray = sickboyrari).
+- artists not on deezer (godspeed is «Black Emperor» there) → albums from last.fm top albums (`_lastfm_albums`).
+- **off-streaming releases** (user: many releases she cares about aren't on streaming): per artist up to `OFF_STREAMING_PER_ARTIST` 2 last.fm albums deezer lacks, stature ≥ 0.4, ≥ 4 tracks → ~73 albums (metro zu zuology, lil tracy, yung bruh, d. savage…). these rows link to soundcloud / youtube / bandcamp search instead of deezer.
+
+**next steps, in order:**
+1. `rm data/eval_pools.json && uv run python -m recommender.evaluate albums` (~20 min) — compare with: explore 0 → in_pool 0.61, top100 0.28–0.31, auc 0.65–0.66; popular baseline top100 0.08, random 0.02. if worse, look at the last changes above first. note: the rym_recs source leaks a bit in eval (rym saw every rating).
+2. genius graph: not in the fusion; hurts @25 via mainstream producers (rick rubin → ed sheeran). filter producers by spread / popularity, re-run `uv run python -m recommender.evaluate` (artist recall) with it added to `CANDIDATE_SOURCES`.
+3. kana / hangul romanization for rated-title matching (would need a small dependency, ask first).
+4. after ~2 weeks of her button use: compare the feedback line «наши» vs «от rym»; raise / lower the rym_recs weight (`SOURCE_WEIGHTS`, last entry).
+5. visualization — she said "later".
+
+**user rules to keep (also in CLAUDE.md):** answer in russian, terse, lowercase-ish, no filler; ask before non-trivial architecture; commits without co-author lines; don't automate rym except the recommendations page on request; «хочу послушать» is not a taste signal; no rating on the site; no audio / cover / text-embedding ideas; russian rap coverage not needed; don't overfit weights to her ratings (noise ±1.5 stars).

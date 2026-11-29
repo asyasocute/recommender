@@ -55,8 +55,11 @@ def _page(db, path, title, body):
 
 def _links(artist, title, deezer_url=None):
     q = quote_plus(f"{artist} {title}")
-    dz = f'<a href="{escape(deezer_url)}">deezer</a> · ' if deezer_url else ""
-    return (f'{dz}<a href="https://rateyourmusic.com/search?searchterm={q}&searchtype=l">rym</a>'
+    # not on deezer: point at where off-streaming releases usually live
+    listen = (f'<a href="{escape(deezer_url)}">deezer</a>' if deezer_url else
+              f'<a href="https://soundcloud.com/search/albums?q={q}">soundcloud</a> · <a href="https://www.youtube.com/results?search_query={q}">youtube</a>'
+              f' · <a href="https://bandcamp.com/search?q={q}">bandcamp</a>')
+    return (f'{listen} · <a href="https://rateyourmusic.com/search?searchterm={q}&searchtype=l">rym</a>'
             f' · <a href="https://www.last.fm/search/albums?q={q}">last.fm</a>')
 
 
