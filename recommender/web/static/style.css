@@ -25,8 +25,9 @@ table { width:100%; border-collapse:collapse; margin-top:8px; }
 td { padding:8px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
 tr:hover td { background:var(--hover); }
 td.n { color:var(--muted); width:2em; text-align:right; }
-td.act { width:8em; text-align:right; }
+td.act { width:8.5em; text-align:right; }
 td.act form { display:block; margin-bottom:4px; }
+td.act button { width:100%; white-space:nowrap; }
 img { width:44px; height:44px; display:block; border-radius:2px; object-fit:cover; }
 h2 { font-size:15px; margin:28px 0 4px; }
 h2 .m { font-weight:normal; }

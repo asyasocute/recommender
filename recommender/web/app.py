@@ -269,7 +269,7 @@ def _pool_index(db):
 
 def _relisten_btn(r, back):
     qs = escape(urlencode({"key": r["key"], "artist": r["artist"], "title": r["title"], "back": back}))
-    return f'<form class="inline" method="post" action="/relisten?{qs}"><button class="small">хочу переслушать</button></form>'
+    return f'<form class="inline" method="post" action="/relisten?{qs}"><button class="small">переслушать</button></form>'
 
 
 def _plain_row(r, note, action, label, back, relisten=False):
@@ -338,7 +338,7 @@ def _heard_row(h, cover=None, remove=False, confirm=False):
 def _confirm_btns(h):
     qs = escape(urlencode({"key": h["key"], "artist": h["artist"], "title": h["title"], "back": "/rate"}))
     return (f'<td class="act"><form class="inline" method="post" action="/heard?{qs}"><button class="small">слушала</button></form>'
-            f'<form class="inline" method="post" action="/relisten?{qs}"><button class="small">хочу переслушать</button></form>'
+            f'<form class="inline" method="post" action="/relisten?{qs}"><button class="small">переслушать</button></form>'
             f'<form class="inline" method="post" action="/notheard?{qs}"><button class="small">не слушала</button></form></td>')
 
 
