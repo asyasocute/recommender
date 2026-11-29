@@ -18,8 +18,9 @@ from sklearn.preprocessing import normalize
 from recommender import sources, store
 from recommender.clients.deezer import Deezer, deezer_similar
 from recommender.clients.lastfm import LastFM
+from recommender.clients.lastfm import cover as lastfm_cover
 from recommender.clients.listenbrainz import listenbrainz_similar
-from recommender.heard import _attach_heard, build_heard, save_heard, scrobbled_albums
+from recommender.heard import _attach_heard, build_heard, save_heard
 from recommender.rank import rank
 from recommender.sources import library, unique
 from recommender.text import NOT_AN_ALBUM, NOT_AN_ARTIST, album_key, clean_tags, norm_title
@@ -89,7 +90,6 @@ def build_pool(db) -> list[dict]:
     fm, dz = LastFM(db), Deezer(db)
     lib = library(db, seeds)
     known = seeds.known()
-    heard = scrobbled_albums(db, seeds)
 
     fused = sources.fuse(*CANDIDATE_SOURCES, weights=SOURCE_WEIGHTS)(db, seeds)
     # similar artists from every source, known ones included: an artist i've heard a little of is neither "new" nor among
@@ -139,10 +139,21 @@ def build_pool(db) -> list[dict]:
                 "wishlist": wish, "known_artist": a["known"], "artist_score": a["artist_score"], "via": a["via"], "sources": a.get("sources", []),
                 "tags": album_tags(fm, a["queries"] + [d["name"]], al["title"]),
                 "stature": st.get(t, 0.0 if st else None),  # missing from a known discography = minor release
-                "heard": heard.get((k, t), 0) or heard.get((sources.norm(d["name"]), t), 0),
             })
         if i % 25 == 0:
             print(f"artists {i}/{len(artists)}, albums {len(pool)}", flush=True)
+
+    def extra(k, artist, title, *, wishlist, info=None, cover=None, url=None, tags_from=None, via="wishlist", stature_=None):
+        """an album outside the deezer discography walk: rym wishlist, my list, albums i started"""
+        info = info or {}
+        in_pool.add(album_key(k, title))
+        pool.append({
+            "artist_key": k, "artist": info.get("artist") or artist, "title": title, "year": "", "type": "album",
+            "fans": None, "deezer_url": url if url and "deezer" in url else None, "lastfm_url": info.get("url"),
+            "cover": cover or lastfm_cover(info), "wishlist": wishlist, "known_artist": k in known,
+            "artist_score": artists.get(k, {}).get("artist_score", 0.0), "via": [(via, 0)], "sources": [],
+            "tags": album_tags(fm, tags_from or [artist], title), "stature": stature_,
+        })
 
     # rym wishlist albums deezer doesn't have: still in the pool (wishlist stays in recs), cover/tags from last.fm
     in_pool = {album_key(p["artist_key"], p["title"]) for p in pool}
@@ -155,44 +166,20 @@ def build_pool(db) -> list[dict]:
         if album_key(k, item["title"]) in in_pool or norm_title(item["title"]) in wish_titles:
             continue
         info = next((i for q in item["queries"] if (i := fm.album_info(q, item["title"]))), {})
-        cover = next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)
-        pool.append({
-            "artist_key": k, "artist": info.get("artist") or item["queries"][0], "title": item["title"], "year": "", "type": "album",
-            "fans": 0, "deezer_url": None, "lastfm_url": info.get("url"), "cover": cover, "wishlist": True, "known_artist": k in known,
-            "artist_score": artists.get(k, {}).get("artist_score", 0.0), "via": [("wishlist", 0)], "sources": [],
-            "tags": album_tags(fm, item["queries"], item["title"]), "stature": None, "heard": heard.get((k, norm_title(item["title"])), 0),
-        })
+        extra(k, item["queries"][0], item["title"], wishlist=True, info=info, tags_from=item["queries"])
 
     # my «хочу послушать» list (saved on the site) must survive rebuilds even if its artist drops out of the candidates
-    in_pool = {album_key(p["artist_key"], p["title"]) for p in pool}
     for r in db.execute("select * from my_wishlist"):
-        if r["key"] in in_pool:
-            continue
-        k = r["key"].split("|", 1)[0]
-        pool.append({
-            "artist_key": k, "artist": r["artist"], "title": r["title"], "year": "", "type": "album", "fans": 0,
-            "deezer_url": r["url"] if r["url"] and "deezer" in r["url"] else None, "lastfm_url": None, "cover": r["cover"],
-            "wishlist": True, "known_artist": k in known, "artist_score": artists.get(k, {}).get("artist_score", 0.0),
-            "via": [("wishlist", 0)], "sources": [], "tags": album_tags(fm, [r["artist"]], r["title"]), "stature": None,
-            "heard": heard.get((k, norm_title(r["title"])), 0),
-        })
+        if r["key"] not in in_pool:
+            extra(r["key"].split("|", 1)[0], r["artist"], r["title"], wishlist=True, cover=r["cover"], url=r["url"])
 
     # albums i started but that aren't candidates yet: add them so the model can say whether they're worth finishing
-    in_pool = {album_key(p["artist_key"], p["title"]) for p in pool}
-    for h in build_heard(db):
-        if h["state"] not in ("started", "repeat") or h["key"] in in_pool:
-            continue
-        k = h["key"].split("|", 1)[0]
-        info = fm.album_info(h["artist"], h["title"])
-        cover = next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)
-        a = artists.get(k)
-        pool.append({
-            "artist_key": k, "artist": h["artist"], "title": h["title"], "year": "", "type": "album", "fans": 0,
-            "deezer_url": None, "lastfm_url": info.get("url"), "cover": cover, "wishlist": False, "known_artist": True,
-            "artist_score": a["artist_score"] if a else 0.0, "via": [("you", 0)], "sources": [],
-            "tags": album_tags(fm, [h["artist"]], h["title"]), "stature": stature(fm, [h["artist"]]).get(norm_title(h["title"])),
-        })
-        in_pool.add(h["key"])
+    heard_list = build_heard(db)
+    for h in heard_list:
+        if h["state"] in ("started", "repeat") and h["key"] not in in_pool:
+            extra(h["key"].split("|", 1)[0], h["artist"], h["title"], wishlist=False, info=fm.album_info(h["artist"], h["title"]),
+                  via="you", stature_=stature(fm, [h["artist"]]).get(norm_title(h["title"])))
+    save_heard(db, heard_list)  # «оценить» / «дослушать» read it; built once per rebuild
 
     _attach_heard(db, seeds, pool, dz, fm)
 
@@ -258,8 +245,8 @@ def resolve_album(dz: Deezer, fm: LastFM, artist: str, title: str) -> dict:
             return {"artist": tr["artist"]["name"], "title": al["title"], "cover": al.get("cover_medium"),
                     "url": f"https://www.deezer.com/album/{al['id']}", "found": "deezer (по треку)"}
     if info := fm.album_info(artist, title):
-        cover = next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)
-        return {"artist": info.get("artist") or artist, "title": info.get("name") or title, "cover": cover, "url": info.get("url"), "found": "last.fm"}
+        return {"artist": info.get("artist") or artist, "title": info.get("name") or title, "cover": lastfm_cover(info),
+                "url": info.get("url"), "found": "last.fm"}
     return {"artist": artist, "title": title, "cover": None, "url": None, "found": None}
 
 
@@ -290,11 +277,10 @@ def main():
     if pool is None:
         pool = build_pool(db)
         save_pool(db, pool)
-        save_heard(db, build_heard(db))
     for r in rank(pool, a.explore, a.niche, a.n):
         mark = " [в вишлисте]" if r["wishlist"] else ""
         via = ", ".join(v[0] for v in r["via"])
-        print(f"{r['score']:5.2f}  {r['artist']} — {r['title']} ({r['year']}, {r['type']}, {r['fans']} fans){mark}  ← {via}")
+        print(f"{r['score']:5.2f}  {r['artist']} — {r['title']} ({r['year']}, {r['type']}, {r['fans'] or '?'} fans){mark}  ← {via}")
 
 
 if __name__ == "__main__":

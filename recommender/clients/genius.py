@@ -39,11 +39,17 @@ class Genius:
             if wait > 0:
                 time.sleep(wait)
             self._last = time.monotonic()
-            r = self.http.get(API + path, params=params)
+            try:
+                r = self.http.get(API + path, params=params)
+            except httpx.HTTPError:  # dropped connection / timeout
+                time.sleep(2 ** attempt + 3)
+                continue
             if r.status_code == 429 or r.status_code >= 500:
                 time.sleep(2 ** attempt + 3)
                 continue
             break
+        else:
+            return {}  # gave up for now; not cached
         if r.status_code == 404:
             data = {}
         else:

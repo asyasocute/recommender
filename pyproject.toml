@@ -7,8 +7,16 @@ dependencies = [
     "fastapi>=0.165.0",
     "httpx>=0.29.0",
     "numpy>=2.5.5",
-    "playwright>=1.65.2",
     "scikit-learn>=1.9.1",
     "scipy>=1.18.1",
     "uvicorn>=0.55.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+filterwarnings = ["ignore::DeprecationWarning"]

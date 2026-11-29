@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 import httpx
 
+from recommender import store
 from recommender.sources import Seeds, norm
 
 LB = "https://api.listenbrainz.org/1"
@@ -28,8 +29,8 @@ class ListenBrainz:
 
     def _get(self, service: str, url: str, interval: float, **params):
         key = f"{service}:{url}?" + "&".join(f"{k}={params[k]}" for k in sorted(params))
-        if row := self.db.execute("select response from api_cache where key = ?", (key,)).fetchone():
-            return json.loads(row[0])
+        if (hit := store.cached(self.db, "api_cache", key, 30 if service == "lb" else None)) is not None:
+            return hit
         for attempt in range(6):
             wait = self._last[service] + interval - time.monotonic()
             if wait > 0:
@@ -102,7 +103,6 @@ def listenbrainz_similar(db, seeds: Seeds, n_pos=N_SEEDS) -> dict:
 
 
 if __name__ == "__main__":
-    from recommender import store
     db = store.connect()
     s = Seeds(db)
     known = s.known()

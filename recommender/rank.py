@@ -4,17 +4,18 @@ import math
 import random
 
 import numpy as np
+from scipy.stats import rankdata
 from sklearn.feature_extraction import DictVectorizer
 from sklearn.preprocessing import normalize
 
 from recommender.heard import HEARD_MIN_TRACKS
 
+
 def _pct(x: np.ndarray) -> np.ndarray:
-    """percentile rank in [0, 1]; ties share a rank"""
+    """percentile rank in [0, 1]; ties share a rank (argsort would order them by list position)"""
     if len(x) < 2:
         return np.full(len(x), 0.5)
-    order = x.argsort().argsort()
-    return order / (len(x) - 1)
+    return (rankdata(x, method="average") - 1) / (len(x) - 1)
 
 
 # album eval grid 2026-11-29 (split folds 0-2 / 3-4): flat optimum; mode affinity adds nothing
@@ -37,7 +38,9 @@ def features(pool: list[dict], explore=0.5, niche=0.5, w=FIT_WEIGHTS) -> dict[st
     mode = np.where(np.isnan(ma), 0.5, _pct(np.nan_to_num(ma, nan=0.0)))
     fit = w["artist"] * artist + w["tag"] * tag + w["stature"] * big + w.get("mode", 0.0) * mode
     novelty = 0.5 * np.array([not p["known_artist"] for p in pool]) + 0.5 * (1 - _pct(np.array([p["closest_liked"] for p in pool])))
-    obscurity = 1 - _pct(np.log1p(np.array([p["fans"] for p in pool], dtype=float)))
+    fans = np.array([p["fans"] if p.get("fans") is not None else np.nan for p in pool], dtype=float)
+    # unknown fan count (albums deezer doesn't list) = middle, not "most obscure"
+    obscurity = np.where(np.isnan(fans), 0.5, 1 - _pct(np.log1p(np.nan_to_num(fans, nan=0.0))))
     score = fit + 1.2 * (explore - 0.5) * novelty + 0.8 * (niche - 0.5) * obscurity
     # explore lowers the fit floor but never removes it
     keep = fit >= np.quantile(fit, 0.6 - 0.5 * explore)
@@ -92,4 +95,4 @@ def rank(pool: list[dict], explore=0.5, niche=0.5, n=30, rng_seed=None, hide_hea
     return out
 
 
-assert list(_pct(np.array([3.0, 1.0, 2.0]))) == [1.0, 0.0, 0.5]
+assert list(_pct(np.array([3.0, 1.0, 2.0]))) == [1.0, 0.0, 0.5] and list(_pct(np.array([0.0, 0.0, 5.0]))) == [0.25, 0.25, 1.0]

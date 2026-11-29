@@ -1,6 +1,7 @@
 import json
 import time
 from datetime import datetime, timezone
+from recommender import store
 from recommender.paths import ENV
 
 import httpx
@@ -8,6 +9,7 @@ import httpx
 API = "https://ws.audioscrobbler.com/2.0/"
 MIN_INTERVAL = 0.25  # last.fm asks for no more than ~5 req/s
 RETRYABLE = {8, 11, 16, 29}  # operation failed, service offline, temporary error, rate limit
+MAX_AGE_DAYS = {"artist.getSimilar": 30, "artist.getTopAlbums": 30}  # change as artists release / scenes move
 
 
 def env() -> dict[str, str]:
@@ -23,20 +25,27 @@ class LastFM:
 
     def call(self, method: str, cache: bool = True, **params) -> dict:
         key = method + "?" + "&".join(f"{k}={params[k]}" for k in sorted(params))
-        if cache and (row := self.db.execute("select response from lastfm_cache where key = ?", (key,)).fetchone()):
-            return json.loads(row[0])
+        if cache and (hit := store.cached(self.db, "lastfm_cache", key, MAX_AGE_DAYS.get(method))) is not None:
+            return hit
+        data = {"error": "no response"}
         for attempt in range(5):
             wait = self._last + MIN_INTERVAL - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
             self._last = time.monotonic()
-            r = self.http.get(API, params={"method": method, "api_key": self.key, "format": "json", **params})
-            data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"error": -r.status_code}
+            try:
+                r = self.http.get(API, params={"method": method, "api_key": self.key, "format": "json", **params})
+                data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"error": -r.status_code}
+            except (httpx.HTTPError, ValueError):  # dropped connection, timeout, broken body
+                time.sleep(2 ** attempt + 2)
+                continue
             if data.get("error") in RETRYABLE or r.status_code >= 500:
                 time.sleep(2 ** attempt)
                 continue
             break
         if "error" in data and data["error"] != 6:  # 6 = not found: a real answer, cache it
+            if cache and (old := store.stale(self.db, "lastfm_cache", key)) is not None:
+                return old  # refresh failed: an old answer beats a crashed rebuild
             raise RuntimeError(f"last.fm {method} {params}: {data}")
         if cache:
             with self.db:
@@ -75,3 +84,8 @@ class LastFM:
 
     def album_info(self, artist: str, album: str) -> dict:
         return self.call("album.getInfo", artist=artist, album=album, autocorrect=1).get("album", {})
+
+
+def cover(info: dict) -> str | None:
+    """largest image url of an album.getInfo answer"""
+    return next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)

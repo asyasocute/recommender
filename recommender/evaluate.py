@@ -113,7 +113,7 @@ def segment(fm, artists) -> str:
 
 BASELINES = {
     "random": lambda pool, rng: rng.random(len(pool)),
-    "popular": lambda pool, rng: np.log1p([p["fans"] for p in pool]),  # most deezer fans first
+    "popular": lambda pool, rng: np.log1p([p["fans"] or 0 for p in pool]),  # most deezer fans first
 }
 
 

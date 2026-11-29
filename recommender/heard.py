@@ -4,19 +4,11 @@ import json
 
 from recommender import sources
 from recommender.clients.lastfm import LastFM
+from recommender.clients.lastfm import cover as lastfm_cover
 from recommender.sources import library
 from recommender.text import NOT_A_RELEASE, norm_title
 
 HEARD_MIN_TRACKS = 3  # this many distinct scrobbled tracks = "i've heard it, just never rated it"
-
-
-def scrobbled_albums(db, seeds: sources.Seeds) -> dict[tuple[str, str], int]:
-    """(artist_key, norm_title) → distinct tracks I scrobbled from it"""
-    tracks: dict[tuple[str, str], set] = {}
-    for r in db.execute("select distinct artist, album, track from scrobbles where album is not null"):
-        a = sources.norm(r["artist"])
-        tracks.setdefault((seeds.alias.get(a, a), norm_title(r["album"])), set()).add(r["track"])
-    return {k: len(v) for k, v in tracks.items()}
 
 
 FINISHED = 0.6     # share of an album's tracks scrobbled → «дослушала», hidden from recs
@@ -34,7 +26,7 @@ def scrobble_stats(db, seeds: sources.Seeds) -> dict[tuple[str, str], dict]:
         t = norm_title(r["track"])
         st["tracks"][t] = st["tracks"].get(t, 0) + r["n"]
         st["plays"] += r["n"]
-        if r["n"] >= max(st["tracks"].values()):
+        if st["tracks"][t] >= max(st["tracks"].values()):  # accumulated: "Track" + "Track (feat. X)" count together
             st["top"] = (r["track"], st["tracks"][t])
     return out
 
@@ -100,7 +92,7 @@ def build_heard(db) -> list[dict]:
         info = fm.album_info(artist, album)
         tracks = (info.get("tracks") or {}).get("track") or []
         total = len(tracks) if isinstance(tracks, list) else 1
-        cover = next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)
+        cover = lastfm_cover(info)
         if (tracks and total <= 2) or (not tracks and norm_title(top[0]) == norm_title(album)):
             continue  # a single, not an album
         out.append({"key": f"{k[0]}|{k[1]}", "artist": artist, "title": album, "cover": cover, "tracks": len(st["tracks"]), "total": total or None,

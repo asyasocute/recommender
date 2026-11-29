@@ -26,7 +26,7 @@ uv run python -m recommender.web      # http://127.0.0.1:8000
 tabs:
 - **рекомендации**: explore / niche knobs, taste-mode filter, «по группам», hover card «почему», «перемешать», hide-my-list checkbox, feedback metric at the bottom.
 - **хочу послушать**: my list (add by hand: «artist — album» per line), rym wishlist, дослушать (started albums the model thinks fit).
-- **оценить**: marked «слушала» or finished by scrobbles, not rated yet.
+- **оценить**: marked «слушала» or finished by scrobbles, not rated yet; «хочу переслушать» moves an album back to my list.
 - **скрыто**: «не хочу».
 
 buttons per album: хочу послушать / слушала / не хочу. none of them is a taste signal; only rym ratings train the model.
@@ -41,6 +41,8 @@ uv run python -m recommender.evaluate albums         # album-level holdout of th
 uv run python -m recommender.clients.genius          # genius producer/feature graph (crawl + preview; not in the fusion yet)
 uv run python -m recommender.clients.listenbrainz    # listenbrainz lb-radio (crawl + preview)
 ```
+
+tests (on a temp copy of the db, no network): `uv run pytest`.
 
 nothing is baked in: everything is recomputed from the db. scrobbles: drop last.fm export dumps as `data/scrobbles-*.json` and run sync.
 
@@ -70,4 +72,6 @@ experimental/       taste.py (nmf on rym descriptors), bandcamp.py (buyer-overla
 - `lastfm_cache`, `api_cache`: raw api responses (api_cache keys `deezer:` / `genius:` / `lb:` / `mb:`).
 - `pool`, `heard`: candidate pool and scrobbled-unrated albums with heard state (rebuilt by «обновить данные»).
 - `my_wishlist`, `my_heard`, `my_skip`, `my_unheard`: the site's «хочу» / «слушала» / «не хочу» / «не слушала» (key `artist_key|norm_title`).
-- `shown`: albums the recs page showed, for the feedback metric.
+- `seen`: albums the recs page showed (first time), for the feedback metric.
+
+api caches expire for things that change: deezer artist/related/search and last.fm similar/top albums after 30 days, listenbrainz similar after 30 days; a failed refresh falls back to the old answer.

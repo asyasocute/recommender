@@ -7,7 +7,7 @@ from html import escape
 from urllib.parse import quote, quote_plus, urlencode
 
 from pathlib import Path
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -17,6 +17,7 @@ from recommender.clients import deezer, lastfm
 app = FastAPI()
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 state = {"busy": False, "log": ""}
+sync_lock = threading.Lock()  # check-then-set on a dict flag races when two POSTs land together
 
 
 
@@ -154,7 +155,7 @@ def _rows(recs, mine, back):
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 30, seed: int | None = None,
-          heard: int = 0, mode: str = "", group: int = 0, nowant: int = 0):
+          show_heard: int = Query(0, alias="heard"), mode: str = "", group: int = 0, nowant: int = 0):
     explore, niche, n = min(max(explore, 0), 1), min(max(niche, 0), 1), min(max(n, 1), 200)
     if seed is None:  # the seed lives in the url so a page reload shows the same list
         return RedirectResponse(f"/?{urlencode(dict(request.query_params) | {'seed': random.randrange(10**6)})}", status_code=303)
@@ -169,7 +170,7 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     hidden = skipped | (mine if nowant else set())
     pool = [p | ({"wishlist": True} if k in mine else {}) | ({"heard_state": None, "heard": 0} if k in unheard else {})
             for p in pool if (k := text.album_key(p["artist_key"], p["title"])) not in hidden]
-    ranked = rank.rank(pool, explore, niche, len(pool), seed, hide_heard=not heard, min_tau=REROLL_TAU) if pool else []
+    ranked = rank.rank(pool, explore, niche, len(pool), seed, hide_heard=not show_heard, min_tau=REROLL_TAU) if pool else []
     modes = sorted({(p.get("mode_affinity") or 0, p["mode"]) for p in pool if p.get("mode")}, reverse=True)
     items = [r | {"rank": i} for i, r in enumerate((r for r in ranked if not mode or r.get("mode") == mode), 1)][:n]
     reroll = "/?" + urlencode({k: v for k, v in request.query_params.items() if k != "page"} | {"seed": random.randrange(10**6)})
@@ -185,7 +186,7 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
         body = f"<table>{_rows(items, mine, back)}</table>"
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with db:
-        db.executemany("insert into shown values (?,?)", [(text.album_key(r["artist_key"], r["title"]), now) for r in items])
+        db.executemany("insert or ignore into seen values (?,?)", [(text.album_key(r["artist_key"], r["title"]), now) for r in items])
     opts = "".join(f'<option value="{escape(m)}" {"selected" if m == mode else ""}>{escape(m)} ({aff:+.2f})</option>' for aff, m in modes)
     status = "обновляется… (страница обновится сама)" if state["busy"] else escape(state["log"])
     empty = "" if pool else "<p>пула кандидатов нет — нажми «обновить».</p>"
@@ -196,7 +197,7 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
   <label>n <input type="number" name="n" min="1" max="200" value="{n}" style="width:4em"></label>
   <label>вкус <select name="mode"><option value="">все</option>{opts}</select></label>
   <label><input type="checkbox" name="group" value="1" {"checked" if group else ""}> по группам</label>
-  <label><input type="checkbox" name="heard" value="1" {"checked" if heard else ""}> показывать уже слушанное</label>
+  <label><input type="checkbox" name="heard" value="1" {"checked" if show_heard else ""}> показывать уже слушанное</label>
   <label><input type="checkbox" name="nowant" value="1" {"checked" if nowant else ""}> скрыть «хочу послушать»</label>
   <input type="hidden" name="seed" value="{seed}">
   <button>показать</button>
@@ -213,7 +214,7 @@ def _feedback(db, days=30) -> str:
     """of the albums the recs page showed in the last `days`, how many i then marked. the honest quality number:
     the offline eval only measures re-finding albums i already found myself"""
     row = db.execute(f"""
-        with s as (select distinct key from shown where datetime(shown_at) >= datetime('now', '-{days} days'))
+        with s as (select key from seen where datetime(first_shown_at) >= datetime('now', '-{days} days'))
         select count(*),
                sum(key in (select key from my_wishlist)), sum(key in (select key from my_heard)), sum(key in (select key from my_skip))
         from s""").fetchone()
@@ -257,10 +258,16 @@ def _pool_index(db):
     return scored, {text.album_key(p["artist_key"], p["title"]): p for p in scored}
 
 
-def _plain_row(r, note, action, label, back):
+def _relisten_btn(r, back):
+    qs = escape(urlencode({"key": r["key"], "artist": r["artist"], "title": r["title"], "back": back}))
+    return f'<form class="inline" method="post" action="/relisten?{qs}"><button class="small">хочу переслушать</button></form>'
+
+
+def _plain_row(r, note, action, label, back, relisten=False):
     img = f'<img src="{escape(r["cover"])}" alt="">' if "cover" in r.keys() and r["cover"] else ""
     return (f'<tr><td>{img}</td><td><div><span class="t">{escape(r["title"])}</span> — {escape(r["artist"])}</div>'
             f'<div class="m">{note} · {_links(r["artist"], r["title"])}</div></td><td class="act">'
+            f'{_relisten_btn(r, back) if relisten else ""}'
             f'<form class="inline" method="post" action="{action}?key={quote(r["key"])}&back={back}"><button class="small">{label}</button></form></td></tr>')
 
 
@@ -322,6 +329,7 @@ def _heard_row(h, cover=None, remove=False, confirm=False):
 def _confirm_btns(h):
     qs = escape(urlencode({"key": h["key"], "artist": h["artist"], "title": h["title"], "back": "/rate"}))
     return (f'<td class="act"><form class="inline" method="post" action="/heard?{qs}"><button class="small">слушала</button></form>'
+            f'<form class="inline" method="post" action="/relisten?{qs}"><button class="small">хочу переслушать</button></form>'
             f'<form class="inline" method="post" action="/notheard?{qs}"><button class="small">не слушала</button></form></td>')
 
 
@@ -340,10 +348,10 @@ def rate():
     for r in marked:
         p = by_key.get(r["key"])
         r = dict(r) | {"cover": p.get("cover") if p else None}
-        marked_rows.append(_plain_row(r, f"отметила {r['added_at'][:10]}", "/unheard", "не слушала", "/rate"))
+        marked_rows.append(_plain_row(r, f"отметила {r['added_at'][:10]}", "/unheard", "не слушала", "/rate", relisten=True))
     marked_keys = {r["key"] for r in marked}
     finished = [h for h in heard.load_heard(db)
-                if h["state"] == "finished" and h["key"] not in rated | marked_keys | _unheard(db) | _skipped(db)]
+                if h["state"] == "finished" and h["key"] not in rated | marked_keys | _unheard(db) | _skipped(db) | _mine(db)]
     heard_rows = [_heard_row(h, h.get("cover") or (by_key.get(h["key"]) or {}).get("cover"), confirm=True) for h in finished]
     return _page(db, "/rate", "оценить", f"""
 <p class="hint">оцени на rym (ссылка «rym» у каждого альбома), потом скачай экспорт и нажми «обновить» в рекомендациях — оценённое отсюда уйдёт само и попадёт в модель.</p>
@@ -367,7 +375,20 @@ def hidden():
 
 
 def _safe_back(back: str) -> str:
-    return back if back.startswith("/") and not back.startswith("//") else "/"
+    # "//x" and "/\\x" are both read by browsers as another host
+    return back if back.startswith("/") and not back.startswith(("//", "/\\")) else "/"
+
+
+LOCAL_ORIGINS = {"http://127.0.0.1:8000", "http://localhost:8000"}
+
+
+@app.middleware("http")
+async def same_origin_posts(request: Request, call_next):
+    """any page open in the browser can post to localhost; only accept posts from this site (or no browser at all)"""
+    origin = request.headers.get("origin")
+    if request.method == "POST" and origin is not None and origin not in LOCAL_ORIGINS:
+        return HTMLResponse("forbidden", status_code=403)
+    return await call_next(request)
 
 
 @app.post("/want")
@@ -383,11 +404,11 @@ def want(key: str, artist: str, title: str, cover: str = "", url: str = "", back
 async def add(request: Request):
     """hand-typed «artist — album» lines → my_wishlist (form posted urlencoded; parsed by hand, no multipart dependency)"""
     from urllib.parse import parse_qs
-    text = parse_qs((await request.body()).decode()).get("lines", [""])[0]
+    typed = parse_qs((await request.body()).decode()).get("lines", [""])[0]
     db = store.connect()
     dz, fm, seeds = deezer.Deezer(db), lastfm.LastFM(db), sources.Seeds(db)
     ok, bad = [], []
-    for line in filter(str.strip, text.splitlines()):
+    for line in filter(str.strip, typed.splitlines()):
         parsed = text.parse_line(line)
         if not parsed:
             bad.append(line.strip())
@@ -446,6 +467,17 @@ def not_heard(key: str, artist: str = "", title: str = "", back: str = "/"):
     return RedirectResponse(_safe_back(back), status_code=303)
 
 
+@app.post("/relisten")
+def relisten(key: str, artist: str, title: str, back: str = "/rate"):
+    """heard it, want to hear it again: back into my list (and so into recs), out of «оценить»"""
+    db = store.connect()
+    with db:
+        db.execute("insert or ignore into my_wishlist values (?,?,?,?,?,?)",
+                   (key, artist, title, None, None, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        db.execute("delete from my_heard where key = ?", (key,))
+    return RedirectResponse(_safe_back(back), status_code=303)
+
+
 @app.post("/unskip")
 def unskip(key: str, back: str = "/"):
     db = store.connect()
@@ -461,18 +493,18 @@ def _sync_job():
         sync.sync_releases(db)
         sync.import_scrobbles(db, online=True)
         candidates.save_pool(db, candidates.build_pool(db))
-        heard.save_heard(db, heard.build_heard(db))
         state["log"] = "обновлено"
     except BaseException as e:  # SystemExit from sync carries a user-facing message
         state["log"] = f"ошибка: {e}"
         traceback.print_exc()
     finally:
         state["busy"] = False
+        sync_lock.release()
 
 
 @app.post("/sync")
 def run_sync():
-    if not state["busy"]:
+    if sync_lock.acquire(blocking=False):
         state["busy"] = True
         threading.Thread(target=_sync_job, daemon=True).start()
     return RedirectResponse("/", status_code=303)

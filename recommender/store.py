@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from datetime import datetime, timezone
 from recommender.paths import DATA
 
 DB = DATA / "music.db"
@@ -64,10 +65,11 @@ create table if not exists my_heard (
     title text not null,
     added_at text not null
 );
--- albums the recs page showed (for the feedback metric: what share of shown albums got «хочу» / «не хочу» / «слушала»)
-create table if not exists shown (
-    key text not null,
-    shown_at text not null
+-- albums the recs page showed, first time only (feedback metric: what share of shown albums got «хочу» / «не хочу» / «слушала»)
+drop table if exists shown;  -- old per-render log, replaced by seen
+create table if not exists seen (
+    key text primary key,
+    first_shown_at text not null
 );
 -- "not heard": overrides scrobble-based heard detection (scrobbles were wrong)
 create table if not exists my_unheard (
@@ -84,7 +86,8 @@ create table if not exists my_skip (
 """
 
 
-def connect(path=DB) -> sqlite3.Connection:
+def connect(path=None) -> sqlite3.Connection:
+    path = path or DB
     path.parent.mkdir(exist_ok=True)
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
@@ -101,3 +104,21 @@ def library(db) -> list[dict]:
         d = json.loads(r["data"]) if r["data"] else {}
         out.append(d | {"album_id": r["album_id"], "url": r["url"], "my_rating": r["rating"], "wishlist": bool(r["wishlist"]), "date": r["date"]})
     return out
+
+
+def cached(db, table: str, key: str, max_age_days: float | None = None):
+    """cached api response (parsed json) or None; older than max_age_days counts as missing.
+    the stale row is returned by stale() so a failed refresh can fall back to it"""
+    row = db.execute(f"select response, fetched_at from {table} where key = ?", (key,)).fetchone()
+    if not row:
+        return None
+    if max_age_days is not None:
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(row["fetched_at"])
+        if age.total_seconds() > max_age_days * 86400:
+            return None
+    return json.loads(row["response"])
+
+
+def stale(db, table: str, key: str):
+    row = db.execute(f"select response from {table} where key = ?", (key,)).fetchone()
+    return json.loads(row[0]) if row else None

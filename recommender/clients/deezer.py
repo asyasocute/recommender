@@ -6,10 +6,13 @@ from datetime import datetime, timezone
 
 import httpx
 
+from recommender import store
 from recommender.sources import COLLAB, Seeds, norm
 
 API = "https://api.deezer.com"
 MIN_INTERVAL = 0.15  # documented limit: 50 requests / 5 s
+# discographies, related artists and search results change (new releases); album details don't
+MAX_AGE_DAYS = {"/artist/": 30, "/search": 30}
 
 
 class Deezer:
@@ -20,20 +23,29 @@ class Deezer:
 
     def get(self, path: str, **params) -> dict:
         key = "deezer:" + path + "?" + "&".join(f"{k}={params[k]}" for k in sorted(params))
-        if row := self.db.execute("select response from api_cache where key = ?", (key,)).fetchone():
-            return json.loads(row[0])
+        max_age = next((d for prefix, d in MAX_AGE_DAYS.items() if path.startswith(prefix)), None)
+        if (hit := store.cached(self.db, "api_cache", key, max_age)) is not None:
+            return hit
+        data = None
         for attempt in range(5):
             wait = self._last + MIN_INTERVAL - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
             self._last = time.monotonic()
-            data = self.http.get(API + path, params=params).json()
+            try:
+                data = self.http.get(API + path, params=params).json()
+            except (httpx.HTTPError, ValueError):  # dropped connection, timeout, html error page
+                data = None
+                time.sleep(2 ** attempt + 2)
+                continue
             # code 4 = quota exceeded; back off and retry
             if isinstance(data, dict) and data.get("error", {}).get("code") == 4:
                 time.sleep(2 ** attempt + 5)
                 continue
             break
-        if "error" in data and data["error"].get("code") != 800:  # 800 = no data: a real answer
+        if data is None or "error" in data and data["error"].get("code") != 800:  # 800 = no data: a real answer
+            if (old := store.stale(self.db, "api_cache", key)) is not None:
+                return old  # refresh failed: an old answer beats a crashed rebuild
             raise RuntimeError(f"deezer {path} {params}: {data}")
         with self.db:
             self.db.execute("insert or replace into api_cache values (?,?,?)",
