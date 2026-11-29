@@ -64,6 +64,11 @@ create table if not exists my_heard (
     title text not null,
     added_at text not null
 );
+-- "not heard": overrides scrobble-based heard detection (scrobbles were wrong)
+create table if not exists my_unheard (
+    key text primary key,
+    added_at text not null
+);
 -- "don't want to listen": hidden from recommendations
 create table if not exists my_skip (
     key text primary key,

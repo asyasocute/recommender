@@ -370,11 +370,13 @@ def build_heard(db) -> list[dict]:
         if len(st["tracks"]) < 2 and top[1] < REPEAT_PLAYS:
             continue  # one stray track: not a listen of the album
         artist, album, last = names[k]
-        tracks = (fm.album_info(artist, album).get("tracks") or {}).get("track") or []
+        info = fm.album_info(artist, album)
+        tracks = (info.get("tracks") or {}).get("track") or []
         total = len(tracks) if isinstance(tracks, list) else 1
+        cover = next((im["#text"] for im in reversed(info.get("image", [])) if im.get("#text")), None)
         if (tracks and total <= 2) or (not tracks and norm_title(top[0]) == norm_title(album)):
             continue  # a single, not an album
-        out.append({"key": f"{k[0]}|{k[1]}", "artist": artist, "title": album, "tracks": len(st["tracks"]), "total": total or None,
+        out.append({"key": f"{k[0]}|{k[1]}", "artist": artist, "title": album, "cover": cover, "tracks": len(st["tracks"]), "total": total or None,
                     "plays": st["plays"], "top": top, "last": last,
                     "state": heard_state(len(st["tracks"]), total or None, top[1])})
     return sorted(out, key=lambda h: -h["last"])

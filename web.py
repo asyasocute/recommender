@@ -68,11 +68,11 @@ try {
 } catch (e) {}
 document.addEventListener('submit', async e => {
   const f = e.target, a = new URL(f.action);
-  if (!['/want', '/unwant', '/skip', '/unskip', '/heard', '/unheard'].includes(a.pathname)) return;
+  if (!['/want', '/unwant', '/skip', '/unskip', '/heard', '/unheard', '/notheard'].includes(a.pathname)) return;
   e.preventDefault();
   const r = await fetch(a, {method: 'POST', redirect: 'manual'});
   if (r.type !== 'opaqueredirect' && !r.ok) return f.submit();
-  if (['/skip', '/unskip', '/heard', '/unheard'].includes(a.pathname)) return f.closest('tr').remove();
+  if (['/skip', '/unskip', '/heard', '/unheard', '/notheard'].includes(a.pathname)) return f.closest('tr').remove();
   const b = f.querySelector('button'), q = a.searchParams;
   if (a.pathname === '/want') { f.dataset.want = a.search; f.action = '/unwant?key=' + encodeURIComponent(q.get('key')); b.textContent = '✓ в списке'; }
   else if (f.dataset.want) { f.action = '/want' + f.dataset.want; b.textContent = 'хочу послушать'; }
@@ -126,6 +126,10 @@ def _mine(db) -> set[str]:
 def _rated_keys(db) -> set[str]:
     lib = recommend.library(db, sources.Seeds(db))
     return {recommend.album_key(ak, t) for (ak, t), item in lib.items() if item["rating"] is not None}
+
+
+def _unheard(db) -> set[str]:
+    return {r[0] for r in db.execute("select key from my_unheard")}
 
 
 def _skipped(db) -> set[str]:
@@ -221,8 +225,9 @@ def index(request: Request, explore: float = 0.5, niche: float = 0.5, n: int = 3
     # rank the whole pool once so mode filters/groups don't shift the percentile features
     skipped = _skipped(db)
     # my «хочу послушать» list behaves like the rym wishlist: stays in recs, exempt from the fit floor and per-artist cap
-    pool = [p | {"wishlist": True} if recommend.album_key(p["artist_key"], p["title"]) in mine else p
-            for p in pool if recommend.album_key(p["artist_key"], p["title"]) not in skipped]
+    unheard = _unheard(db)
+    pool = [p | ({"wishlist": True} if k in mine else {}) | ({"heard_state": None, "heard": 0} if k in unheard else {})
+            for p in pool if (k := recommend.album_key(p["artist_key"], p["title"])) not in skipped]
     ranked = recommend.rank(pool, explore, niche, len(pool), seed, hide_heard=not heard, min_tau=REROLL_TAU) if pool else []
     modes = sorted({(p.get("mode_affinity") or 0, p["mode"]) for p in pool if p.get("mode")}, reverse=True)
     items = [r | {"rank": i} for i, r in enumerate((r for r in ranked if not mode or r.get("mode") == mode), 1)][:n]
@@ -333,13 +338,19 @@ def wishlist():
 <table>{todo_rows}</table>""")
 
 
-def _heard_row(h, cover=None, remove=False):
+def _heard_row(h, cover=None, remove=False, confirm=False):
     frac = f"{h['tracks']}/{h['total']}" if h["total"] else str(h["tracks"])
     rep = f" · «{escape(h['top'][0])}» {h['top'][1]}×" if h["top"][1] >= recommend.REPEAT_PLAYS else ""
     img = f'<img src="{escape(cover)}" alt="">' if cover else ""
     return (f'<tr><td>{img}</td><td><span class="t">{escape(h["title"])}</span> — {escape(h["artist"])}'
             f'<div class="m">{frac} тр.{rep} · последний раз {datetime.fromtimestamp(h["last"], timezone.utc):%Y-%m-%d}'
-            f' · {_links(h["artist"], h["title"])}</div></td>{_remove_btn(h) if remove else ""}</tr>')
+            f' · {_links(h["artist"], h["title"])}</div></td>{_remove_btn(h) if remove else _confirm_btns(h) if confirm else ""}</tr>')
+
+
+def _confirm_btns(h):
+    qs = escape(urlencode({"key": h["key"], "artist": h["artist"], "title": h["title"], "back": "/rate"}))
+    return (f'<td class="act"><form class="inline" method="post" action="/heard?{qs}"><button class="small">слушала</button></form>'
+            f'<form class="inline" method="post" action="/notheard?{qs}"><button class="small">не слушала</button></form></td>')
 
 
 def _remove_btn(h):
@@ -358,8 +369,10 @@ def rate():
         p = by_key.get(r["key"])
         r = dict(r) | {"cover": p.get("cover") if p else None}
         marked_rows.append(_plain_row(r, f"отметила {r['added_at'][:10]}", "/unheard", "не слушала", "/rate"))
-    heard = [h for h in recommend.load_heard(db) if h["state"] == "finished" and h["key"] not in rated]
-    heard_rows = [_heard_row(h) for h in heard]
+    marked_keys = {r["key"] for r in marked}
+    heard = [h for h in recommend.load_heard(db)
+             if h["state"] == "finished" and h["key"] not in rated | marked_keys | _unheard(db) | _skipped(db)]
+    heard_rows = [_heard_row(h, h.get("cover") or (by_key.get(h["key"]) or {}).get("cover"), confirm=True) for h in heard]
     return _page(db, "/rate", "оценить", f"""
 <p class="hint">оцени на rym (ссылка «rym» у каждого альбома), потом скачай экспорт и нажми «обновить» в рекомендациях — оценённое отсюда уйдёт само и попадёт в модель.</p>
 <h2>отметила «слушала» ({len(marked)})</h2>
@@ -424,6 +437,15 @@ def mark_heard(key: str, artist: str, title: str, back: str = "/"):
 def unmark_heard(key: str, back: str = "/"):
     db = store.connect()
     with db:
+        db.execute("delete from my_heard where key = ?", (key,))
+    return RedirectResponse(_safe_back(back), status_code=303)
+
+
+@app.post("/notheard")
+def not_heard(key: str, artist: str = "", title: str = "", back: str = "/"):
+    db = store.connect()
+    with db:
+        db.execute("insert or ignore into my_unheard values (?,?)", (key, datetime.now(timezone.utc).isoformat(timespec="seconds")))
         db.execute("delete from my_heard where key = ?", (key,))
     return RedirectResponse(_safe_back(back), status_code=303)
 
